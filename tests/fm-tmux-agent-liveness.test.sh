@@ -206,10 +206,12 @@ pass "tmux liveness: unrelated muse-containing command names stay ambiguous"
 # real executable file rather than a symlink, because macOS takes the title
 # from the resolved target's name, so it is skipped where no C compiler exists.
 
+TITLED_BUILT=0
 if [ -n "$CC_BIN" ] &&
   "$CC_BIN" -o "$LAB/bin/claude/2.1.220" "$LAB/spin.c" 2>/dev/null &&
   "$CC_BIN" -o "$LAB/bin/decoy/2.1.220" "$LAB/spin.c" 2>/dev/null; then
   new_window titled "$LAB/bin/claude/2.1.220"
+  TITLED_BUILT=1
   wait_for_state "$SESSION:titled" alive \
     || fail "a version-named executable under a harness install path must classify alive"
   assert_sources_disagree "$SESSION:titled" "version-string process name"
@@ -279,6 +281,28 @@ fm_backend_tmux_foreground_comms "$SESSION:no-such-window" >/dev/null \
 [ "$(fm_backend_agent_state tmux "$SESSION:no-such-window")" = missing ] \
   || fail "an absent window in a readable session must classify missing, not whatever the fallback pane runs"
 pass "tmux liveness: an absent window classifies missing rather than inheriting tmux's active-window fallback"
+
+# --- the proof a busy verdict needs before it may become dead ----------------
+# bin/fm-busy-lib.sh overrides a busy verdict only when fm_backend_agent_exited
+# proves no agent process runs at the endpoint, so the proof must hold for an
+# idle shell, a gone window, and an agent's leftover background job, and must
+# refuse every pane that may still hold an agent, whichever name source names it.
+# Every window below already reached its verdict above.
+
+fm_backend_agent_exited tmux "$SESSION:idle" \
+  || fail "an idle shell pane must prove the agent gone"
+fm_backend_agent_exited tmux "$SESSION:no-such-window" \
+  || fail "an absent window must prove the agent gone"
+fm_backend_agent_exited tmux "$SESSION:background" \
+  || fail "a pane whose only harness-named process is a background job must prove the agent gone"
+held="agent muse launcher unknown decoy-musescore"
+[ "$TITLED_BUILT" = 1 ] && held="$held titled"
+for window in $held; do
+  if fm_backend_agent_exited tmux "$SESSION:$window"; then
+    fail "a pane that may still hold an agent ($window, $(fm_backend_agent_state tmux "$SESSION:$window")) proved the agent gone"
+  fi
+done
+pass "tmux liveness: the agent-exit proof holds for an idle shell, a gone window, or a leftover background job, and never for a pane that may hold an agent"
 
 cleanup_all
 trap - EXIT

@@ -354,3 +354,16 @@ fm_backend_tmux_agent_alive() {  # <target>
     *) printf 'unknown' ;;
   esac
 }
+
+# fm_backend_tmux_agent_exited: the tmux proof behind fm_backend_agent_exited.
+# Both qualifying verdicts hold for every harness: missing means the exact
+# window is absent from a successful inventory, and dead means the pane's
+# foreground holds nothing but shells, which a live agent of any verified
+# harness never leaves because fm_backend_tmux_classify_process_name names
+# each of them an agent.
+fm_backend_tmux_agent_exited() {  # <target>
+  case "$(fm_backend_tmux_agent_state "$1")" in
+    dead|missing) return 0 ;;
+  esac
+  return 1
+}

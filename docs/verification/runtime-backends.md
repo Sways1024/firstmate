@@ -610,6 +610,29 @@ The settled Herdr pane matched the pane captured when the signal surfaced, insid
 The absorb requires `fm_backend_agent_alive` to read exactly `alive` both when the snapshot is recorded and when the duplicate is checked, so the absorbed duplicate also shows that Herdr 0.8.0 reports an idle Claude pane as alive.
 The same test against the watcher before this guard failed at the first re-arm, which surfaced a bare `stale:` for the unchanged idle pane 56 seconds after the signal.
 
+### Exited agent behind a busy record
+
+A real Claude worker killed mid-turn was verified on 2026-11-28 with Herdr 0.8.0, Claude Code 2.1.332, and `claude-haiku-5-5` on macOS, in a guarded `fm-lab-` session whose teardown tripwire passed:
+
+```sh
+FM_WATCH_EXITED_AGENT_HERDR_E2E=1 HERDR_LAB_HELPER=bin/fm-herdr-lab.sh \
+  tests/fm-watch-exited-agent-herdr-live-e2e.test.sh
+```
+
+Observed output:
+
+```text
+ok - real Claude on Herdr: a live worker busy in a tool call reads alive and the watcher raises nothing
+ok - real Claude on Herdr: a worker killed mid-turn with its record left busy surfaces a stale 34s after the kill
+ok - real Claude on Herdr: crew state reports the exited agent instead of working
+evidence: claude 2.1.332 (Claude Code), model claude-haiku-5-5, surfaced 34s after the kill, crew state: state: unknown · source: pane · harness state unavailable (dead agent-exited)
+```
+
+While the worker was busy in a foreground tool call, Herdr's `agent get` reported it `working`, so the agent-exit proof refused and the watcher raised nothing across a 62-second round.
+After `SIGKILL` of the exact Claude process named by the lab pane's process information, the record stayed `busy source=claude-hook event=user-prompt-submit`, `agent get` answered `agent_not_found`, and the pane passed the strict idle-shell sample.
+A mid-turn `/exit` confirmed through Claude Code's background-work dialog did run `SessionEnd` and recorded idle in the same lab, which is why the test kills the process rather than typing `/exit`.
+The same test against the watcher before the agent-exit override, with only its proof assertion removed, did not surface the killed worker within its 300-second window.
+
 ## Zellij
 
 The current compatibility floor and latest verification are Zellij 0.44.0 with `jq` on macOS aarch64.

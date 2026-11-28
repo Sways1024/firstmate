@@ -121,6 +121,11 @@ set -u
 case "${1:-}" in
   display-message)
     [ "${FM_FAKE_TMUX_PANE_ALIVE:-1}" = "1" ] || exit 1
+    # The agent liveness probe reads the pane's foreground command; anything
+    # but a harness or shell name keeps its verdict ambiguous.
+    case "$*" in
+      *pane_current_command*) printf '%s\n' "${FM_FAKE_TMUX_CURRENT_COMMAND:-fakepane}"; exit 0 ;;
+    esac
     _print=0
     # Return cursor_y when the format asks for it (pane_input_pending).
     for _a in "$@"; do
@@ -130,7 +135,16 @@ case "${1:-}" in
     [ "$_print" = 1 ] && printf 'fakepane\n'
     exit 0 ;;
   list-windows)
-    [ -n "${FM_FAKE_TMUX_WINDOW:-}" ] && printf '%s\n' "$FM_FAKE_TMUX_WINDOW"
+    # A per-session window-name inventory (the agent liveness probe) lists the
+    # bare window name, as real tmux does; the all-session listing keeps the
+    # full session:window target.
+    if [ -n "${FM_FAKE_TMUX_WINDOW:-}" ]; then
+      case "$*" in
+        *'#{session_name}'*) printf '%s\n' "$FM_FAKE_TMUX_WINDOW" ;;
+        *'#{window_name}'*) printf '%s\n' "${FM_FAKE_TMUX_WINDOW#*:}" ;;
+        *) printf '%s\n' "$FM_FAKE_TMUX_WINDOW" ;;
+      esac
+    fi
     exit 0 ;;
   capture-pane)
     # Honor a single-line band capture (-S N -E M, both non-negative) for the

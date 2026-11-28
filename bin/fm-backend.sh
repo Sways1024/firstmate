@@ -1017,6 +1017,26 @@ fm_backend_agent_alive() {  # <backend> <target>
   esac
 }
 
+# fm_backend_agent_exited: 0 only when <backend> proves that no agent process
+# of ANY harness runs at <target>.
+# bin/fm-busy-lib.sh requires this proof before a busy verdict may become
+# dead, so a live worker is never reported gone.
+# It is deliberately narrower than fm_backend_agent_alive's dead: Herdr's
+# agent-free reading reflects only the harnesses Herdr's own detection
+# recognizes, so each adapter owns the harness-independent proof for its
+# backend.
+# Zellij, Orca, and cmux have no verified liveness probe and never qualify.
+fm_backend_agent_exited() {  # <backend> <target>
+  local backend=$1 target=$2
+  [ -n "$target" ] || return 1
+  fm_backend_source "$backend" 2>/dev/null || return 1
+  case "$backend" in
+    tmux) fm_backend_tmux_agent_exited "$target" ;;
+    herdr) fm_backend_herdr_agent_exited "$target" ;;
+    *) return 1 ;;
+  esac
+}
+
 # --- native event push (backend-extensible) ---------------------------------
 #
 # The watcher's event-wait splice (bin/fm-watch.sh) is backend-agnostic: it asks

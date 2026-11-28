@@ -2382,6 +2382,26 @@ fm_backend_herdr_agent_alive() {  # <target>
   esac
 }
 
+# fm_backend_herdr_agent_exited: the Herdr proof behind fm_backend_agent_exited.
+# A structurally gone pane qualifies on its own.
+# An agent-free pane does not: `agent get` answers agent_not_found for any
+# harness Herdr's own detection does not recognize (Herdr 0.8.0 lists no
+# muse), so the pane must also pass one strict idle-shell sample proving it
+# holds nothing but its own idle shell.
+# One sample rather than the settle loop is enough because callers ask again
+# on their own cadence: a sample spoiled by a prompt helper only delays the
+# verdict, while a running agent fails every sample.
+fm_backend_herdr_agent_exited() {  # <target>
+  local target=$1
+  case "$(fm_backend_herdr_agent_state "$target")" in
+    missing) return 0 ;;
+    dead) ;;
+    *) return 1 ;;
+  esac
+  fm_backend_herdr_parse_target "$target" || return 1
+  fm_backend_herdr_pane_idle_shell_sample "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" >/dev/null
+}
+
 # fm_backend_herdr_create_task: create the task's tab (one pane) in
 # <container> ("session:workspace_id"). Herdr does NOT enforce label
 # uniqueness itself (verified: two tabs can share a label), so the duplicate

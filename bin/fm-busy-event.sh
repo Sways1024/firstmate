@@ -28,6 +28,16 @@
 #       an old task from retiring a newly armed incarnation. A missing sidecar
 #       is already retired, so any orphan record is removed idempotently.
 #
+# Every arm and apply also maintains the turn-start sidecar
+# (state/<id>.busy-since, format owned by bin/fm-busy-lib.sh) under the same
+# lock.
+# A write that enters busy from any other state records that write's own gen,
+# seq, and ts; a write that stays busy leaves it alone; a write that leaves
+# busy removes it; retire removes it with the record.
+# The sidecar is best-effort: a failed sidecar write never fails the record
+# write, because a missing sidecar only returns its reader to the previous
+# anchor.
+#
 # Exit codes: 0 applied; 1 refused (stale gen, unarmed task, lock timeout,
 # invalid input); 2 usage. Adapter hook command lines append `|| true` so a
 # refusal never breaks the harness's own lifecycle.
@@ -117,12 +127,33 @@ lock_acquire() {
 }
 lock_release() { rmdir "$LOCK" 2>/dev/null || true; }
 
+REC_TS=
 write_record() {  # <gen> <seq>
   local tmp
   tmp="$REC.tmp.$$"
+  REC_TS=$(date +%s)
   printf 'v1 gen=%s seq=%s state=%s source=%s event=%s ts=%s\n' \
-    "$1" "$2" "$NEW_STATE" "$SOURCE" "$EVENT" "$(date +%s)" > "$tmp" || return 1
+    "$1" "$2" "$NEW_STATE" "$SOURCE" "$EVENT" "$REC_TS" > "$tmp" || return 1
   mv -f "$tmp" "$REC"
+}
+
+# Maintain the turn-start sidecar for the record write_record just wrote (see
+# the header): record a write that enters busy, keep it across busy-to-busy
+# writes, and remove it on every write that leaves busy.
+# A failed write removes any sidecar left behind rather than keep a stale one.
+since_update() {  # <gen> <seq> <previous-record-was-busy:0|1>
+  local since tmp
+  since=$(fm_busy_since_path "$STATE" "$ID")
+  if [ "$NEW_STATE" != busy ]; then
+    rm -f "$since" 2>/dev/null || true
+    return 0
+  fi
+  [ "$3" = 1 ] && return 0
+  tmp="$since.tmp.$$"
+  if ! { printf 'v1 gen=%s seq=%s ts=%s\n' "$1" "$2" "$REC_TS" > "$tmp" && mv -f "$tmp" "$since"; } 2>/dev/null; then
+    rm -f "$tmp" "$since" 2>/dev/null || true
+  fi
+  return 0
 }
 
 old_umask=$(umask)
@@ -135,6 +166,7 @@ if [ "$CMD" = arm ]; then
     printf '%s\n' "$GEN" > "$GEN_FILE.tmp.$$" && mv -f "$GEN_FILE.tmp.$$" "$GEN_FILE" \
       && write_record "$GEN" 1
   } || { lock_release; umask "$old_umask"; echo "error: arm failed for $ID" >&2; exit 1; }
+  since_update "$GEN" 1 0
   lock_release
   umask "$old_umask"
   printf '%s\n' "$GEN"
@@ -156,7 +188,7 @@ fi
 lock_acquire || { umask "$old_umask"; exit 1; }
 CURRENT=$(fm_busy_current_gen "$STATE" "$ID") || {
   if [ "$CMD" = retire ] && [ ! -e "$GEN_FILE" ] && [ ! -L "$GEN_FILE" ]; then
-    rm -f "$REC" || {
+    rm -f "$REC" "$(fm_busy_since_path "$STATE" "$ID")" || {
       lock_release
       umask "$old_umask"
       echo "error: busy-state retirement failed for $ID" >&2
@@ -181,7 +213,7 @@ if [ "$GEN" != "$CURRENT" ]; then
   exit 1
 fi
 if [ "$CMD" = retire ]; then
-  rm -f "$GEN_FILE" "$REC" || {
+  rm -f "$GEN_FILE" "$REC" "$(fm_busy_since_path "$STATE" "$ID")" || {
     lock_release
     umask "$old_umask"
     echo "error: busy-state retirement failed for $ID" >&2
@@ -192,6 +224,7 @@ if [ "$CMD" = retire ]; then
   exit 0
 fi
 OLD_SEQ=0
+OLD_BUSY=0
 if [ -f "$REC" ]; then
   old_line=$(head -n 1 "$REC" 2>/dev/null || true)
   case "$old_line" in
@@ -202,6 +235,7 @@ if [ -f "$REC" ]; then
         ''|*[!0-9]*) OLD_SEQ=0 ;;
         *) OLD_SEQ=$old_seq_field ;;
       esac
+      case "$old_line" in *" state=busy "*) OLD_BUSY=1 ;; esac
       ;;
   esac
 fi
@@ -211,6 +245,7 @@ write_record "$GEN" $((OLD_SEQ + 1)) || {
   echo "error: record write failed for $ID" >&2
   exit 1
 }
+since_update "$GEN" $((OLD_SEQ + 1)) "$OLD_BUSY"
 lock_release
 umask "$old_umask"
 exit 0

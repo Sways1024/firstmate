@@ -109,6 +109,15 @@ record_pi_busy() {  # <state-dir> <id>
     --source pi-ext --event agent-start
 }
 
+# Age the moment <id>'s current busy turn began to <epoch>, by rewriting only
+# the ts of the turn-start sidecar the real writer recorded (its format is
+# owned by bin/fm-busy-lib.sh), keeping the writer's own gen and seq.
+backdate_busy_turn_start() {  # <state-dir> <id> <epoch>
+  local f="$1/$2.busy-since" line
+  IFS= read -r line < "$f" || fail "no turn-start sidecar to backdate for $2"
+  printf '%s ts=%s\n' "${line% ts=*}" "$3" > "$f"
+}
+
 reap() { kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
 
 # --- pure classifier predicates (fm-classify-lib.sh) ------------------------
@@ -1219,9 +1228,15 @@ test_wedge_timer_recheck_suppresses_escalation_while_busy_contract_working() (
     --source claude-hook --event user-prompt-submit
   FM_HOME="$dir"
   FM_STATE_OVERRIDE="$state"
-  export FM_HOME FM_STATE_OVERRIDE
+  # The worker's Claude is still running in its window, so the backend's
+  # agent probe reads it alive and the busy record is the whole verdict.
+  FM_FAKE_TMUX_WINDOW=$window
+  FM_FAKE_TMUX_CURRENT_COMMAND=claude
+  export FM_HOME FM_STATE_OVERRIDE FM_FAKE_TMUX_WINDOW FM_FAKE_TMUX_CURRENT_COMMAND
   # shellcheck source=/dev/null
   . "$ROOT/bin/fm-watch.sh"
+  # shellcheck disable=SC2329 # runtime override consumed by the sourced backend probe
+  tmux() { "$dir/fakebin/tmux" "$@"; }
   WAKE_LOG="$dir/wakes.log"
   : > "$WAKE_LOG"
   # shellcheck disable=SC2329 # runtime override consumed by the sourced watcher
@@ -1249,6 +1264,44 @@ test_wedge_timer_recheck_suppresses_escalation_while_busy_contract_working() (
   grep -F "escalation 1" "$WAKE_LOG" >/dev/null || fail "post-suppression escalation did not restart the streak at 1: $(cat "$WAKE_LOG")"
   grep -F "possible wedge" "$state/.wake-queue" >/dev/null || fail "post-suppression escalation was not queued"
   pass "wedge escalation is suppressed while the busy contract says working and fires once it stops"
+)
+
+# A busy record whose agent has exited is not working: the same expired timer
+# must escalate instead of being extended, because the record will never close.
+test_wedge_timer_recheck_escalates_for_an_exited_agent_with_a_busy_record() (
+  dir=$(make_case wedge-recheck-exited); state="$dir/state"
+  window="test:fm-recheck-exited"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  ssf="$state/.stale-since-$key"
+  ewf="$state/.wedge-escalations-$key"
+  printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/recheck-exited.meta"
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$state" recheck-exited)
+  "$ROOT/bin/fm-busy-event.sh" apply "$state" recheck-exited busy --gen "$gen" \
+    --source claude-hook --event user-prompt-submit
+  FM_HOME="$dir"
+  FM_STATE_OVERRIDE="$state"
+  # The window is still there but only its shell remains in the foreground,
+  # and no validation run is attributed to the crew.
+  FM_FAKE_TMUX_WINDOW=$window
+  FM_FAKE_TMUX_CURRENT_COMMAND=zsh
+  FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh"
+  export FM_HOME FM_STATE_OVERRIDE FM_FAKE_TMUX_WINDOW FM_FAKE_TMUX_CURRENT_COMMAND FM_CREW_STATE_BIN
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-watch.sh"
+  # shellcheck disable=SC2329 # runtime override consumed by the sourced backend probe
+  tmux() { "$dir/fakebin/tmux" "$@"; }
+  WAKE_LOG="$dir/wakes.log"
+  : > "$WAKE_LOG"
+  # shellcheck disable=SC2329 # runtime override consumed by the sourced watcher
+  wake() { printf '%s\n' "$1" >> "$WAKE_LOG"; }
+
+  grep -q 'state=busy' "$state/recheck-exited.busy-state" || fail "precondition: the record must still read busy"
+  echo $(( $(date +%s) - 500 )) > "$ssf"
+  wedge_timer_check "$window" "$ssf" "non-terminal stale" "$ewf"
+  grep -F "stale: $window (idle " "$WAKE_LOG" >/dev/null \
+    || fail "an exited agent's busy record still extended the wedge timer: $(cat "$WAKE_LOG")"
+  grep -F "possible wedge" "$state/.wake-queue" >/dev/null || fail "the exited agent's escalation was not queued"
+  pass "a busy record whose agent has exited no longer extends the wedge timer"
 )
 
 # --- wedge escalation streak resets on positive progress signals (#1769) ------
@@ -1516,9 +1569,11 @@ test_busy_pane_repeated_escalation_reaches_demand_deep_inspection() {
 }
 
 # Behavioral proof that the production default (no FM_BUSY_TURN_MAX_SECS override
-# anywhere in this env) is 3600s: a completed turn 5 minutes old must not start a
+# anywhere in this env) is 3600s: a busy turn 5 minutes old must not start a
 # wedge timer, while one 66 minutes old must - bracketing the default around 3600
 # without waiting a literal hour.
+# Both anchors are aged together: the last completed turn and the moment the
+# current turn's record entered busy.
 test_busy_pane_default_turn_age_bound_is_3600s() {
   local dir state fakebin out capture_file window key pane_hash sig pid
   dir=$(make_case busy-default-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
@@ -1535,29 +1590,207 @@ test_busy_pane_default_turn_age_bound_is_3600s() {
 
   set_mtime $(( $(date +%s) - 300 )) "$state/busy-default.turn-ended"
   prime_turnend_seen "$state/busy-default.turn-ended"
+  backdate_busy_turn_start "$state" busy-default $(( $(date +%s) - 300 ))
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   if ! wait_live "$pid" 30; then
-    reap "$pid"; fail "a 5-minute-old completed turn tripped the default busy-turn-age bound: $(cat "$out")"
+    reap "$pid"; fail "a 5-minute-old busy turn tripped the default busy-turn-age bound: $(cat "$out")"
   fi
-  [ ! -e "$state/.stale-since-$key" ] || fail "a 5-minute-old completed turn started a wedge timer under the default bound"
+  [ ! -e "$state/.stale-since-$key" ] || fail "a 5-minute-old busy turn started a wedge timer under the default bound"
   reap "$pid"
 
   set_mtime $(( $(date +%s) - 4000 )) "$state/busy-default.turn-ended"
   prime_turnend_seen "$state/busy-default.turn-ended"
+  backdate_busy_turn_start "$state" busy-default $(( $(date +%s) - 4000 ))
   : > "$out"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   if ! wait_live "$pid" 30; then
-    reap "$pid"; fail "a 66-minute-old completed turn escalated before the wedge threshold under the default bound: $(cat "$out")"
+    reap "$pid"; fail "a 66-minute-old busy turn escalated before the wedge threshold under the default bound: $(cat "$out")"
   fi
-  [ -s "$state/.stale-since-$key" ] || fail "a 66-minute-old completed turn did not start a wedge timer under the default bound (default is not 3600s)"
+  [ -s "$state/.stale-since-$key" ] || fail "a 66-minute-old busy turn did not start a wedge timer under the default bound (default is not 3600s)"
   reap "$pid"
   pass "the production default busy-turn-age bound is 3600s (5min under does not wedge, 66min over does)"
+}
+
+# --- the busy-turn bound counts from the start of the current turn ----------
+# A worker idle for longer than the bound that then takes a new instruction
+# used to be escalated as a possible wedge about FM_STALE_ESCALATE_SECS into
+# that new turn, because the bound aged only its last completed turn.
+# The bound now also anchors on the moment the lifecycle record entered busy,
+# and its length is unchanged.
+
+# Seed a live Claude worker whose last completed turn ended 66 minutes ago and
+# which is busy again, on a stable busy pane.
+seed_busy_after_long_idle() {  # <name> <id> <window>
+  local name=$1 id=$2 window=$3 gen key
+  BUSY_DIR=$(make_case "$name"); BUSY_STATE="$BUSY_DIR/state"
+  BUSY_CAP="$BUSY_DIR/pane.txt"
+  printf '✶ Doing… (12s · ↓ 190 tokens)\n' > "$BUSY_CAP"
+  printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$BUSY_STATE/$id.meta"
+  printf 'working: step 2 of 5\n' > "$BUSY_STATE/$id.status"
+  printf '%s' "$(seen_sig "$BUSY_STATE/$id.status")" > "$BUSY_STATE/.seen-${id}_status"
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$BUSY_STATE" "$id")
+  BUSY_GEN=$gen
+  "$ROOT/bin/fm-busy-event.sh" apply "$BUSY_STATE" "$id" idle --gen "$gen" \
+    --source claude-hook --event stop || fail "could not close the earlier turn"
+  : > "$BUSY_STATE/$id.turn-ended"
+  set_mtime $(( $(date +%s) - 4000 )) "$BUSY_STATE/$id.turn-ended"
+  prime_turnend_seen "$BUSY_STATE/$id.turn-ended"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  printf '%s' "$(hash_text "$(cat "$BUSY_CAP")")" > "$BUSY_STATE/.hash-$key"
+  printf '1\n' > "$BUSY_STATE/.count-$key"
+  BUSY_KEY=$key
+}
+
+# One watcher round under the production default bound; 0 when it exited with a
+# wake, 1 when it was still blocking after about 3 seconds.
+busy_bound_round() {  # <window> <out> [env assignment...]
+  local window=$1 out=$2 pid
+  shift 2
+  env PATH="$BUSY_DIR/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$BUSY_CAP" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_STATE_OVERRIDE="$BUSY_STATE" \
+    FM_CREW_STATE_BIN="$BUSY_DIR/fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    "$@" "$WATCH" > "$out" &
+  pid=$!
+  if wait_live "$pid" 30; then
+    reap "$pid"
+    return 1
+  fi
+  wait "$pid" 2>/dev/null
+  return 0
+}
+
+test_busy_turn_bound_counts_from_current_turn_start() {
+  local window=test:fm-long-idle out
+  seed_busy_after_long_idle busy-after-long-idle long-idle "$window"
+  # The captain's new instruction opens a fresh turn now.
+  "$ROOT/bin/fm-busy-event.sh" apply "$BUSY_STATE" long-idle busy --gen "$BUSY_GEN" \
+    --source claude-hook --event user-prompt-submit || fail "could not open the new turn"
+  [ "$(( $(date +%s) - $(file_mtime "$BUSY_STATE/long-idle.turn-ended") ))" -ge 3600 ] \
+    || fail "precondition: the last completed turn must be older than the default bound"
+  out="$BUSY_DIR/watch.out"
+  if busy_bound_round "$window" "$out"; then
+    fail "a turn that just started after a long idle woke the watcher: $(cat "$out")"
+  fi
+  [ ! -e "$BUSY_STATE/.stale-since-$BUSY_KEY" ] \
+    || fail "a turn that just started after a long idle started a wedge timer (the bound counted from the last completed turn)"
+  pass "the busy-turn bound counts from the start of the current turn, not from the last completed turn"
+}
+
+test_busy_turn_bound_ignores_busy_events_inside_the_turn() {
+  local window=test:fm-long-turn out
+  seed_busy_after_long_idle busy-long-turn long-turn "$window"
+  "$ROOT/bin/fm-busy-event.sh" apply "$BUSY_STATE" long-turn busy --gen "$BUSY_GEN" \
+    --source claude-hook --event user-prompt-submit || fail "could not open the turn"
+  backdate_busy_turn_start "$BUSY_STATE" long-turn $(( $(date +%s) - 3700 ))
+  # A second busy event inside the same turn (a queued prompt, a retry) must
+  # not restart the clock, or a looping turn could hide forever.
+  "$ROOT/bin/fm-busy-event.sh" apply "$BUSY_STATE" long-turn busy --gen "$BUSY_GEN" \
+    --source claude-hook --event user-prompt-submit || fail "could not apply the in-turn event"
+  out="$BUSY_DIR/watch.out"
+  if busy_bound_round "$window" "$out"; then
+    fail "a turn past the bound escalated before the wedge threshold: $(cat "$out")"
+  fi
+  [ -s "$BUSY_STATE/.stale-since-$BUSY_KEY" ] \
+    || fail "a turn that started 62 minutes ago did not start a wedge timer after an in-turn busy event"
+  pass "a busy event inside a turn does not restart the busy-turn bound"
+}
+
+test_busy_turn_bound_without_a_turn_start_keeps_the_completed_turn_anchor() {
+  local window=test:fm-no-start out
+  seed_busy_after_long_idle busy-no-start no-start "$window"
+  "$ROOT/bin/fm-busy-event.sh" apply "$BUSY_STATE" no-start busy --gen "$BUSY_GEN" \
+    --source claude-hook --event user-prompt-submit || fail "could not open the turn"
+  # A record written before the turn-start sidecar existed carries none.
+  rm -f "$BUSY_STATE/no-start.busy-since"
+  out="$BUSY_DIR/watch.out"
+  if busy_bound_round "$window" "$out"; then
+    fail "a busy pane with no recorded turn start escalated before the wedge threshold: $(cat "$out")"
+  fi
+  [ -s "$BUSY_STATE/.stale-since-$BUSY_KEY" ] \
+    || fail "with no recorded turn start the bound no longer aged the last completed turn"
+  pass "with no recorded turn start the busy-turn bound still ages the last completed turn, as before"
+}
+
+# --- a busy record must not hide an agent that has exited -------------------
+# An agent that dies mid-turn without its closing event (a crash, a kill, or
+# memory-pressure termination skips Claude's SessionEnd hook) leaves its record
+# busy, and a busy verdict used to hide the pane until the busy-turn bound - up
+# to an hour.
+# The backend's agent probe now decides whether a busy verdict still stands.
+
+# Seed a Claude worker whose record is busy mid-turn, whose last completed turn
+# was 5 minutes ago (far from the bound), and whose pane is static.
+seed_busy_record_case() {  # <name> <id> <window> <pane-text>
+  local name=$1 id=$2 window=$3 gen
+  BUSY_DIR=$(make_case "$name"); BUSY_STATE="$BUSY_DIR/state"
+  BUSY_CAP="$BUSY_DIR/pane.txt"
+  printf '%s\n' "$4" > "$BUSY_CAP"
+  printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$BUSY_STATE/$id.meta"
+  printf 'working: step 2 of 5\n' > "$BUSY_STATE/$id.status"
+  printf '%s' "$(seen_sig "$BUSY_STATE/$id.status")" > "$BUSY_STATE/.seen-${id}_status"
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$BUSY_STATE" "$id")
+  "$ROOT/bin/fm-busy-event.sh" apply "$BUSY_STATE" "$id" busy --gen "$gen" \
+    --source claude-hook --event user-prompt-submit || fail "could not open the turn"
+  : > "$BUSY_STATE/$id.turn-ended"
+  set_mtime $(( $(date +%s) - 300 )) "$BUSY_STATE/$id.turn-ended"
+  prime_turnend_seen "$BUSY_STATE/$id.turn-ended"
+  BUSY_KEY=$(printf '%s' "$window" | tr ':/.' '___')
+}
+
+test_exited_agent_with_busy_record_surfaces_promptly() {
+  local window=test:fm-crashed out pid
+  seed_busy_record_case exited-busy-record crashed "$window" \
+    'Resume this session with: claude --resume 0b5c
+kayode@mac project %'
+  out="$BUSY_DIR/watch.out"
+  env PATH="$BUSY_DIR/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$BUSY_CAP" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_STATE_OVERRIDE="$BUSY_STATE" \
+    FM_CREW_STATE_BIN="$BUSY_DIR/fakebin/fm-crew-state.sh" \
+    FM_FAKE_CREW_STATE='state: unknown · source: pane · harness state unavailable (dead agent-exited)' \
+    FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 100 \
+    || fail "a busy record over an exited agent stayed hidden (the watcher kept treating the pane as busy)"
+  [ "$(cat "$out")" = "stale: $window" ] || fail "the exited agent surfaced the wrong wake: $(cat "$out")"
+  grep -q 'state=busy' "$BUSY_STATE/crashed.busy-state" || fail "the fixture's record no longer reads busy, so this case proves nothing"
+  awk -F '\t' -v w="$window" '$3 == "stale" && $4 == w { n++ } END { exit(n == 1 ? 0 : 1) }' \
+    "$BUSY_STATE/.wake-queue" || fail "the exited agent's stale was not durably queued exactly once"
+  pass "a busy record no longer hides an exited agent: its static pane surfaces a stale within seconds"
+}
+
+test_live_agent_with_busy_record_stays_busy() {
+  local window=test:fm-working out
+  seed_busy_record_case live-busy-record working "$window" \
+    '⏺ Bash(make test)
+  ⎿  Running… (2m 10s)'
+  out="$BUSY_DIR/watch.out"
+  if busy_bound_round "$window" "$out"; then
+    fail "a live agent's busy record woke the watcher: $(cat "$out")"
+  fi
+  [ ! -e "$BUSY_STATE/.stale-since-$BUSY_KEY" ] || fail "a live agent's busy turn started a wedge timer"
+  pass "a live agent with a busy record still reads busy and is absorbed, as before"
+}
+
+test_unverified_agent_liveness_keeps_busy_record_behaviour() {
+  local window=test:fm-unverified out command
+  for command in node ''; do
+    seed_busy_record_case "unverified-liveness-${command:-unreadable}" unverified "$window" \
+      'Resume this session with: claude --resume 0b5c
+kayode@mac project %'
+    out="$BUSY_DIR/watch.out"
+    if busy_bound_round "$window" "$out" FM_FAKE_TMUX_CURRENT_COMMAND="$command"; then
+      fail "an ambiguous or unreadable agent probe ('$command') changed the busy verdict: $(cat "$out")"
+    fi
+    [ ! -s "$BUSY_STATE/.wake-queue" ] || fail "an ambiguous or unreadable agent probe ('$command') queued a wake"
+  done
+  pass "an agent probe that is ambiguous or unreadable keeps the busy record's verdict exactly as before"
 }
 
 test_nonterminal_stale_repairs_missing_or_corrupt_timer() {
@@ -2518,6 +2751,7 @@ test_stale_terminal_status_overridden_by_active_run
 test_nonterminal_stale_provably_working_absorbed_then_escalated
 test_wedge_escalation_marks_demand_deep_inspection_after_threshold
 test_wedge_timer_recheck_suppresses_escalation_while_busy_contract_working
+test_wedge_timer_recheck_escalates_for_an_exited_agent_with_a_busy_record
 test_wedge_escalation_streak_resets_on_busy_record_advance
 test_wedge_escalation_resets_when_pane_becomes_active
 test_busy_pane_below_turn_age_bound_is_absorbed
@@ -2526,6 +2760,12 @@ test_busy_pane_changing_hash_escalates_past_turn_age_bound
 test_busy_pane_turn_end_touch_resets_age
 test_busy_pane_repeated_escalation_reaches_demand_deep_inspection
 test_busy_pane_default_turn_age_bound_is_3600s
+test_busy_turn_bound_counts_from_current_turn_start
+test_busy_turn_bound_ignores_busy_events_inside_the_turn
+test_busy_turn_bound_without_a_turn_start_keeps_the_completed_turn_anchor
+test_exited_agent_with_busy_record_surfaces_promptly
+test_live_agent_with_busy_record_stays_busy
+test_unverified_agent_liveness_keeps_busy_record_behaviour
 test_nonterminal_stale_not_working_surfaced
 test_nonterminal_stale_paused_absorbed_then_resurfaced
 test_exited_declared_pause_is_bounded_but_live_gate_surfaces
