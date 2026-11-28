@@ -223,6 +223,7 @@ lab pane run "$PANE" "$CMD" >/dev/null || fail "could not launch Claude in the l
 # Answer the first-launch folder-trust dialog, whose default is to exit.
 # Enter is pressed only once the selection has visibly moved, because a key sent
 # before the dialog accepts input leaves "No, exit" selected.
+# shellcheck disable=SC2009 # pgrep -f takes a regex and the marker contains parentheses, so match it as a fixed string.
 tool_running() { ps -axo command= | grep -F "perl -e $MARKER" | grep -vq grep; }
 trusted=0
 for _ in $(seq 1 180); do
@@ -272,7 +273,6 @@ watch_round() {  # <label> <secs>
   fi
   WATCH_PID=
   elapsed=$(( $(date +%s) - start ))
-  ROUND_ELAPSED=$elapsed
   printf '%s\trc=%s\telapsed=%ss\t%s\n' "$label" "$rc" "$elapsed" "$(tr '\n' ' ' < "$out")" >> "$ROUNDS_LOG"
   [ "$elapsed" -le $((i + 30)) ] || fail "the host slept during watcher round $label (${elapsed}s wall time for ${i}s of polling); rerun with the host awake"
   ROUND_OUT=$(cat "$out")

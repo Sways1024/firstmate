@@ -1377,6 +1377,8 @@ fm_backend_herdr_pane_foreground_state() {  # <session> <pane-id>
   local session=$1 pane=$2 info shell_pid foreground_pgid count process_pid
   local name argv0 shell_name is_shell ps_bin stat
   info=$(fm_backend_herdr_cli "$session" pane process-info --pane "$pane" 2>/dev/null) || return 1
+  # An empty reply is unreadable, checked here because jq 1.6 accepts empty input even with -e.
+  [ -n "$info" ] || return 1
   printf '%s' "$info" | jq -e --arg pane "$pane" '
     .result.type == "pane_process_info"
     and .result.process_info.pane_id == $pane

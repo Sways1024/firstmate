@@ -1648,22 +1648,36 @@ seed_busy_after_long_idle() {  # <name> <id> <window>
 }
 
 # One watcher round under the production default bound; 0 when it exited with a
-# wake, 1 when it was still blocking after about 3 seconds.
+# wake, 1 when it was still blocking.
+# The round is decided only once the watcher has completed two stale-loop polls
+# of the window, so a loaded host cannot make a blocking verdict vacuous.
 busy_bound_round() {  # <window> <out> [env assignment...]
-  local window=$1 out=$2 pid
+  local window=$1 out=$2 pid cf before count i=0
   shift 2
+  cf="$BUSY_STATE/.count-$(printf '%s' "$window" | tr ':/.' '___')"
+  before=$(cat "$cf" 2>/dev/null || echo -1)
   env PATH="$BUSY_DIR/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$BUSY_CAP" \
     FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_STATE_OVERRIDE="$BUSY_STATE" \
     FM_CREW_STATE_BIN="$BUSY_DIR/fakebin/fm-crew-state.sh" \
     FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
     "$@" "$WATCH" > "$out" &
   pid=$!
-  if wait_live "$pid" 30; then
-    reap "$pid"
-    return 1
-  fi
-  wait "$pid" 2>/dev/null
-  return 0
+  while [ "$i" -lt 300 ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null
+      return 0
+    fi
+    count=$(cat "$cf" 2>/dev/null || echo -1)
+    case "$count" in ''|*[!0-9]*) count=-1 ;; esac
+    if [ "$count" -ge $((before + 2)) ]; then
+      reap "$pid"
+      return 1
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  reap "$pid"
+  fail "the watcher never completed two stale-loop polls of $window within 30 s"
 }
 
 test_busy_turn_bound_counts_from_current_turn_start() {
