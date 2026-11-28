@@ -450,7 +450,7 @@ test_housekeeping_exited_agent_busy_record_escalates() {
   win="sess:fm-exit-w6"
   pane="$dir/pane.txt"
   printf 'working\n' > "$state/exit-w6.status"
-  printf 'kayode@mac project %%\n' > "$pane"
+  printf 'user@host project %%\n' > "$pane"
   fm_write_meta "$state/exit-w6.meta" "window=$win" "worktree=$dir/wt" "kind=ship" "harness=pi"
   local gen; gen=$("$ROOT/bin/fm-busy-event.sh" arm "$state" exit-w6)
   "$ROOT/bin/fm-busy-event.sh" apply "$state" exit-w6 busy --gen "$gen" \

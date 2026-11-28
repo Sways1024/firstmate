@@ -629,7 +629,7 @@ evidence: claude 2.1.332 (Claude Code), model claude-haiku-5-5, surfaced 34s aft
 ```
 
 While the worker was busy in a foreground tool call, Herdr's `agent get` reported it `working`, so the agent-exit proof refused and the watcher raised nothing across a 62-second round.
-After `SIGKILL` of the exact Claude process named by the lab pane's process information, the record stayed `busy source=claude-hook event=user-prompt-submit`, `agent get` answered `agent_not_found`, and the pane passed the strict idle-shell sample.
+After `SIGKILL` of the exact Claude process named by the lab pane's process information, the record stayed `busy source=claude-hook event=user-prompt-submit`, `agent get` answered `agent_not_found`, and the pane passed the strict idle-shell sample, which is stricter than the shell-at-rest foreground reading the agent-exit proof now uses.
 A mid-turn `/exit` confirmed through Claude Code's background-work dialog did run `SessionEnd` and recorded idle in the same lab, which is why the test kills the process rather than typing `/exit`.
 The same test against the watcher before the agent-exit override, with only its proof assertion removed, did not surface the killed worker within its 300-second window.
 

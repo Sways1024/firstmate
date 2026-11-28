@@ -1748,7 +1748,7 @@ test_exited_agent_with_busy_record_surfaces_promptly() {
   local window=test:fm-crashed out pid
   seed_busy_record_case exited-busy-record crashed "$window" \
     'Resume this session with: claude --resume 0b5c
-kayode@mac project %'
+user@host project %'
   out="$BUSY_DIR/watch.out"
   env PATH="$BUSY_DIR/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$BUSY_CAP" \
     FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_STATE_OVERRIDE="$BUSY_STATE" \
@@ -1783,7 +1783,7 @@ test_unverified_agent_liveness_keeps_busy_record_behaviour() {
   for command in node ''; do
     seed_busy_record_case "unverified-liveness-${command:-unreadable}" unverified "$window" \
       'Resume this session with: claude --resume 0b5c
-kayode@mac project %'
+user@host project %'
     out="$BUSY_DIR/watch.out"
     if busy_bound_round "$window" "$out" FM_FAKE_TMUX_CURRENT_COMMAND="$command"; then
       fail "an ambiguous or unreadable agent probe ('$command') changed the busy verdict: $(cat "$out")"

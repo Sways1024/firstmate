@@ -16,7 +16,7 @@
 #   - while the real agent is busy in that tool call the backend reads it alive,
 #     the agent-exit proof refuses, and the watcher raises nothing;
 #   - after the kill the record still reads busy, Herdr reads the pane
-#     agent-free with only its idle shell, and the watcher surfaces a bare stale
+#     agent-free with its own shell at rest, and the watcher surfaces a bare stale
 #     within minutes rather than after the hour;
 #   - bin/fm-crew-state.sh reports the exited agent instead of working.
 #
@@ -326,7 +326,7 @@ for _ in $(seq 1 30); do
 done
 grep -q 'state=busy source=claude-hook event=user-prompt-submit' "$STATE/$ID.busy-state" \
   || fail "the killed worker's record no longer reads busy, so this run proves nothing: $(cat "$STATE/$ID.busy-state")"
-[ "$exited" = exited ] || fail "Herdr never proved the killed worker's pane agent-free with only its idle shell: $(backend_verdict state) $(lab pane process-info --pane "$PANE")"
+[ "$exited" = exited ] || fail "Herdr never proved the killed worker's pane agent-free with its own shell at rest: $(backend_verdict state) $(lab pane process-info --pane "$PANE")"
 [ "$(backend_verdict state)" = dead ] || fail "Herdr did not read the killed worker's pane agent-free: $(backend_verdict state)"
 
 # --- the exited agent surfaces promptly --------------------------------------

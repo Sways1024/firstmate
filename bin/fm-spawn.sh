@@ -2357,8 +2357,11 @@ if [ "$KIND" != secondmate ]; then
     claude*)
       # Semantic busy-state hooks (bin/fm-busy-lib.sh): UserPromptSubmit opens
       # a turn; Stop (normal completion), StopFailure (API-error turn end),
-      # and SessionEnd (process shutdown) all close it, so an abnormal end can
-      # never leave a stale busy record. Claude fires no hook for a manual
+      # and SessionEnd (process shutdown) all close it.
+      # A crash, kill, or memory-pressure termination skips SessionEnd and
+      # leaves the record busy, which the agent-exit override in
+      # bin/fm-busy-lib.sh surfaces.
+      # Claude fires no hook for a manual
       # interrupt, so the firstmate-controlled interruption procedure
       # (harness-adapters) records idle/fm-interrupt itself. Stop keeps the
       # turn-ended NOTIFICATION touch for the watcher. Every hook command

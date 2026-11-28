@@ -2386,11 +2386,15 @@ fm_backend_herdr_agent_alive() {  # <target>
 # A structurally gone pane qualifies on its own.
 # An agent-free pane does not: `agent get` answers agent_not_found for any
 # harness Herdr's own detection does not recognize (Herdr 0.8.0 lists no
-# muse), so the pane must also pass one strict idle-shell sample proving it
-# holds nothing but its own idle shell.
-# One sample rather than the settle loop is enough because callers ask again
-# on their own cadence: a sample spoiled by a prompt helper only delays the
-# verdict, while a running agent fails every sample.
+# muse), so the pane's own shell must also be at rest in the foreground.
+# That foreground reading is the proof rather than the stricter idle-shell
+# sample because a running agent of any harness takes the foreground from the
+# shell, while a persistent background helper of the shell (gitstatusd, a
+# zsh-async worker, direnv) does not and would otherwise block the proof forever.
+# Every ambiguous or unreadable foreground reading fails the proof.
+# One reading rather than the settle loop is enough because callers ask again
+# on their own cadence: a reading spoiled by a prompt helper only delays the
+# verdict, while a running agent fails every reading.
 fm_backend_herdr_agent_exited() {  # <target>
   local target=$1
   case "$(fm_backend_herdr_agent_state "$target")" in
@@ -2399,7 +2403,7 @@ fm_backend_herdr_agent_exited() {  # <target>
     *) return 1 ;;
   esac
   fm_backend_herdr_parse_target "$target" || return 1
-  fm_backend_herdr_pane_idle_shell_sample "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" >/dev/null
+  [ "$(fm_backend_herdr_pane_foreground_state "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE")" = rest ]
 }
 
 # fm_backend_herdr_create_task: create the task's tab (one pane) in
