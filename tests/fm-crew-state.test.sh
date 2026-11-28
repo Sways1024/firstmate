@@ -1662,6 +1662,51 @@ test_real_tmux_endpoint_shapes() {
   pass "real tmux: gone session, gone window, and bogus target never read working"
 }
 
+# A busy record left behind by an agent that exited mid-turn (a crash or kill
+# skips its closing hook) must not read working: crew state asks the busy
+# contract, which now checks the real endpoint's foreground before trusting a
+# busy verdict.
+# A REAL idle shell and a REAL process carrying a harness name are the two
+# endpoints, on the same private tmux server pattern as the cases above.
+test_real_tmux_exited_agent_busy_record_is_not_working() {
+  reset_fakes
+  if [ -z "$TMUX_BIN" ]; then
+    echo "skip - real tmux exited-agent cases (tmux not found)"
+    return 0
+  fi
+  local d out i id=crashed-crew live=live-crew2 session=fmexited
+  d=$(make_real_tmux_case real-tmux-exited "$id") || fail "could not build the real-tmux case"
+  "$d/fakebin/tmux" new-session -d -s "$session" -n "fm-$id" -c "$d/wt" '/bin/sh' \
+    || fail "could not start the private tmux server"
+  "$d/fakebin/tmux" new-window -d -t "$session:" -n "fm-$live" -c "$d/wt" "bash -c 'exec -a claude sleep 900'" \
+    || fail "could not start the live stand-in"
+  fm_write_meta "$d/state/$id.meta" "window=$session:fm-$id" "worktree=$d/wt" \
+    "kind=ship" "harness=claude"
+  fm_write_meta "$d/state/$live.meta" "window=$session:fm-$live" "worktree=$d/wt" \
+    "kind=ship" "harness=claude"
+  arm_busy_record "$d/state" "$id"
+  arm_busy_record "$d/state" "$live"
+
+  i=0
+  while [ "$i" -lt 50 ]; do
+    out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" "$id")
+    case "$out" in *"state: unknown"*) break ;; esac
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -q 'state=busy' "$d/state/$id.busy-state" || fail "precondition: the exited crew's record must still read busy"
+  assert_contains "$out" "state: unknown" "real tmux: a busy record over an idle shell must not read working"
+  assert_contains "$out" "source: pane" "real tmux: the exited agent is reported from the pane source"
+  assert_contains "$out" "agent-exited" "real tmux: the verdict names the agent exit"
+
+  out=$(PATH="$d/fakebin:$PATH" FM_STATE_OVERRIDE="$d/state" "$CREW_STATE" "$live")
+  assert_contains "$out" "state: working" "real tmux: a running harness with a busy record still reads working"
+  assert_contains "$out" "claude-hook" "real tmux: the running harness still names its semantic source"
+
+  "$d/fakebin/tmux" kill-server >/dev/null 2>&1 || true
+  pass "real tmux: a busy record whose agent exited reads unknown, while a running agent still reads working"
+}
+
 test_missing_run_head_falls_back_to_current_state() {
   reset_fakes
   local d out
@@ -1725,6 +1770,7 @@ test_gone_tmux_session_is_not_working
 test_gone_tmux_window_in_live_session_is_not_working
 test_bogus_tmux_target_is_not_working
 test_real_tmux_endpoint_shapes
+test_real_tmux_exited_agent_busy_record_is_not_working
 test_dead_window_still_reports_terminal_run_step
 test_dead_window_still_reports_active_run_step
 test_no_timeout_uses_perl_bound

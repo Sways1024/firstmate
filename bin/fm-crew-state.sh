@@ -186,12 +186,14 @@ pane_readable() {  # <target>
   esac
 }
 # crew_busy_verdict: the crew's semantic busy state from the one contract
-# owner (bin/fm-busy-lib.sh), as "<busy|idle|unknown> <source>". A converted
+# owner (bin/fm-busy-lib.sh), as "<busy|idle|unknown|dead> <source>". A converted
 # adapter answers from its own lifecycle record; Grok answers from its
 # isolated rendered-tail fallback; a herdr crew's native `busy` is accepted
 # when no record exists, but its native `idle` is NOT, because agent.get
 # reports generation state (idle while a crew blocks on its own long-running
 # foreground tool call) rather than turn state.
+# A busy verdict whose agent has provably exited arrives as `dead agent-exited`,
+# which crew state reports as unknown rather than working.
 crew_busy_verdict() {  # <target>
   local tail40=''
   case "$HARNESS" in

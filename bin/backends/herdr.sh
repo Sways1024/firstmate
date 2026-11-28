@@ -1377,6 +1377,8 @@ fm_backend_herdr_pane_foreground_state() {  # <session> <pane-id>
   local session=$1 pane=$2 info shell_pid foreground_pgid count process_pid
   local name argv0 shell_name is_shell ps_bin stat
   info=$(fm_backend_herdr_cli "$session" pane process-info --pane "$pane" 2>/dev/null) || return 1
+  # An empty reply is unreadable, checked here because jq 1.6 accepts empty input even with -e.
+  [ -n "$info" ] || return 1
   printf '%s' "$info" | jq -e --arg pane "$pane" '
     .result.type == "pane_process_info"
     and .result.process_info.pane_id == $pane
@@ -2380,6 +2382,30 @@ fm_backend_herdr_agent_alive() {  # <target>
     dead|missing) printf 'dead' ;;
     *) printf 'unknown' ;;
   esac
+}
+
+# fm_backend_herdr_agent_exited: the Herdr proof behind fm_backend_agent_exited.
+# A structurally gone pane qualifies on its own.
+# An agent-free pane does not: `agent get` answers agent_not_found for any
+# harness Herdr's own detection does not recognize (Herdr 0.8.0 lists no
+# muse), so the pane's own shell must also be at rest in the foreground.
+# That foreground reading is the proof rather than the stricter idle-shell
+# sample because a running agent of any harness takes the foreground from the
+# shell, while a persistent background helper of the shell (gitstatusd, a
+# zsh-async worker, direnv) does not and would otherwise block the proof forever.
+# Every ambiguous or unreadable foreground reading fails the proof.
+# One reading rather than the settle loop is enough because callers ask again
+# on their own cadence: a reading spoiled by a prompt helper only delays the
+# verdict, while a running agent fails every reading.
+fm_backend_herdr_agent_exited() {  # <target>
+  local target=$1
+  case "$(fm_backend_herdr_agent_state "$target")" in
+    missing) return 0 ;;
+    dead) ;;
+    *) return 1 ;;
+  esac
+  fm_backend_herdr_parse_target "$target" || return 1
+  [ "$(fm_backend_herdr_pane_foreground_state "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE")" = rest ]
 }
 
 # fm_backend_herdr_create_task: create the task's tab (one pane) in

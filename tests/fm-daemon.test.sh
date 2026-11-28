@@ -440,6 +440,32 @@ test_housekeeping_persistent_stale_escalates() {
   pass "persistent stale escalates after threshold and clears its marker"
 }
 
+# A busy record whose agent has exited proves nothing is working: away mode
+# must escalate the persistent stale rather than drop it as resumed.
+test_housekeeping_exited_agent_busy_record_escalates() {
+  local dir state fakebin win pane key
+  dir=$(make_supercase stale-exited)
+  state="$dir/state"
+  fakebin="$dir/fakebin"
+  win="sess:fm-exit-w6"
+  pane="$dir/pane.txt"
+  printf 'working\n' > "$state/exit-w6.status"
+  printf 'user@host project %%\n' > "$pane"
+  fm_write_meta "$state/exit-w6.meta" "window=$win" "worktree=$dir/wt" "kind=ship" "harness=pi"
+  local gen; gen=$("$ROOT/bin/fm-busy-event.sh" arm "$state" exit-w6)
+  "$ROOT/bin/fm-busy-event.sh" apply "$state" exit-w6 busy --gen "$gen" \
+    --source pi-ext --event agent-start
+  key=$(printf '%s' "exit-w6" | tr ':/.' '___')
+  echo $(( $(date +%s) - 500 )) > "$state/.subsuper-stale-$key"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$win" FM_FAKE_TMUX_CAPTURE="$pane" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_STATE_OVERRIDE="$state" FM_STALE_ESCALATE_SECS=240 housekeeping "$state"
+  grep -q 'state=busy' "$state/exit-w6.busy-state" || fail "precondition: the record must still read busy"
+  grep -F "stale persisted" "$state/.subsuper-escalations" >/dev/null 2>&1 \
+    || fail "an exited agent's busy record was dropped as resumed instead of escalated"
+  [ ! -e "$state/.subsuper-stale-$key" ] || fail "stale marker not cleared after escalation"
+  pass "away mode escalates a persistent stale whose busy record outlived its exited agent"
+}
+
 test_housekeeping_resumed_stale_cleared() {
   local dir state fakebin win pane key
   dir=$(make_supercase stale-resumed)
@@ -1846,6 +1872,7 @@ test_housekeeping_migrates_watcher_unpaused_marker_to_clear
 test_housekeeping_seeds_pause_marker_from_status
 test_housekeeping_persistent_stale_escalates
 test_housekeeping_resumed_stale_cleared
+test_housekeeping_exited_agent_busy_record_escalates
 test_housekeeping_paused_resurfaces_and_resets
 test_housekeeping_paused_resumed_cleared
 test_housekeeping_paused_unpaused_cleared

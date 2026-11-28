@@ -2693,6 +2693,93 @@ test_pane_foreground_takeover_settles_before_it_clears_a_pane() {
   pass "pane foreground takeover: settles the pane before clearing it, so an rc that execs after its early samples is still caught"
 }
 
+# fm_backend_herdr_agent_exited is the proof bin/fm-busy-lib.sh needs before a
+# busy verdict may become dead.
+# Herdr's agent_not_found alone is not that proof, because Herdr's own detection
+# does not recognize every harness (Herdr 0.8.0 lists no muse), so a live worker
+# of such a harness can read agent-free; the pane's own shell must also be at
+# rest in the foreground.
+# A background helper of that shell (gitstatusd, a zsh-async worker, direnv)
+# does not spoil the proof, while a running agent of any harness does.
+# REAL processes stand in for the shell and the agent, as in the takeover
+# matrix above, so the process-state half of the proof runs for real.
+test_agent_exited_needs_a_gone_pane_or_a_resting_shell() {
+  local out
+  # shellcheck disable=SC2016  # the case body is shell source the inner bash expands
+  out=$(bash -c '
+. "$0/bin/backends/herdr.sh"
+sleep 300 >/dev/null 2>&1 & RESTING=$!
+sleep 300 >/dev/null 2>&1 & AGENT=$!
+CHILD_FILE="$1/agent-exited.child"
+rm -f "$CHILD_FILE"
+bash -c "sleep 300 & echo \$! > \"\$1\"; wait" _ "$CHILD_FILE" >/dev/null 2>&1 & PARENT=$!
+i=0
+while [ ! -s "$CHILD_FILE" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+CHILD=$(cat "$CHILD_FILE" 2>/dev/null)
+trap "kill $RESTING $AGENT $PARENT $CHILD 2>/dev/null" EXIT
+[ -n "$CHILD" ] || printf "MISMATCH fixture: the shell-with-a-background-child stand-in never started its child\n"
+LOG="$1/agent-exited.calls"
+fm_backend_herdr_cli() {
+  shift
+  printf "%s\n" "$1 $2" >> "$LOG"
+  case "$1 $2" in
+    "pane get") printf "%s" "$PANE_GET" ;;
+    "agent get") printf "%s" "$AGENT_GET" ;;
+    "pane process-info") printf "%s" "$PROCESS_INFO" ;;
+  esac
+}
+present="{\"result\":{\"pane\":{\"pane_id\":\"w1:p1\"}}}"
+info() {  # <shell-pid> <foreground-pid> <name>
+  printf "{\"result\":{\"type\":\"pane_process_info\",\"process_info\":{\"pane_id\":\"w1:p1\",\"shell_pid\":%s,\"foreground_process_group_id\":%s,\"foreground_processes\":[{\"pid\":%s,\"name\":\"%s\",\"argv0\":\"%s\"}]}}}" "$1" "$2" "$2" "$3" "$3"
+}
+expect() {  # <label> <expected-rc>
+  local rc=0
+  : > "$LOG"
+  fm_backend_herdr_agent_exited fmtest:w1:p1 || rc=$?
+  [ "$rc" = "$2" ] || printf "MISMATCH %s: rc=%s expected=%s calls=[%s]\n" "$1" "$rc" "$2" "$(tr "\n" , < "$LOG")"
+}
+PANE_GET="{\"error\":{\"code\":\"pane_not_found\"}}"; AGENT_GET=; PROCESS_INFO=
+expect gone-pane 0
+PANE_GET=$present; AGENT_GET="{\"error\":{\"code\":\"agent_not_found\"}}"
+PROCESS_INFO=$(info "$RESTING" "$RESTING" zsh)
+expect idle-shell 0
+# The case the extra proof exists for: Herdr reads the pane agent-free while a
+# harness it does not recognize runs in the foreground.
+PROCESS_INFO=$(info "$RESTING" "$AGENT" muse-bin-0.1.0-R708.1)
+[ "$(fm_backend_herdr_agent_alive fmtest:w1:p1)" = dead ] \
+  || printf "MISMATCH premise: the agent-free reading no longer reads dead, so the muse case proves nothing\n"
+expect unrecognized-harness-running 1
+# A shell whose persistent helper runs in the background still owns its
+# foreground, so it qualifies even though the stricter idle-shell sample refuses it.
+PROCESS_INFO=$(info "$PARENT" "$PARENT" bash)
+fm_backend_herdr_pane_idle_shell_sample fmtest w1:p1 >/dev/null 2>&1 \
+  && printf "MISMATCH premise: the stand-in shell has no child, so the background-child case proves nothing\n"
+expect shell-with-a-background-child 0
+PROCESS_INFO=$(info "$PARENT" "$CHILD" muse-bin-0.1.0-R708.1)
+expect agent-in-the-shell-foreground 1
+PROCESS_INFO=$(info "$RESTING" "$RESTING" claude)
+expect agent-under-the-shell-pid 1
+PROCESS_INFO="{\"result\":{\"type\":\"pane_process_info\",\"process_info\":{\"pane_id\":\"w1:p1\",\"shell_pid\":$PARENT,\"foreground_process_group_id\":$PARENT,\"foreground_processes\":[{\"pid\":$PARENT,\"name\":\"bash\",\"argv0\":\"bash\"},{\"pid\":$CHILD,\"name\":\"sleep\",\"argv0\":\"sleep\"}]}}}"
+expect ambiguous-foreground 1
+PROCESS_INFO="{\"result\":{\"type\":\"pane_process_info\",\"process_info\":{\"pane_id\":\"w9:p9\",\"shell_pid\":$RESTING,\"foreground_process_group_id\":$RESTING,\"foreground_processes\":[{\"pid\":$RESTING,\"name\":\"zsh\",\"argv0\":\"zsh\"}]}}}"
+expect foreign-pane-process-info 1
+PROCESS_INFO=
+expect unreadable-process-info 1
+PROCESS_INFO="not json"
+expect garbage-process-info 1
+AGENT_GET="{\"result\":{\"agent\":{\"agent\":\"claude\",\"agent_status\":\"working\"}}}"
+PROCESS_INFO=$(info "$RESTING" "$RESTING" zsh)
+expect registered-agent 1
+grep -q "process-info" "$LOG" && printf "MISMATCH registered-agent: a registered agent still read process-info\n"
+AGENT_GET="not json"
+expect unreadable-agent 1
+PANE_GET="{\"error\":{\"code\":\"internal\"}}"
+expect unreadable-pane 1
+' "$ROOT" "$TMP_ROOT" 2>&1)
+  [ -z "$out" ] || fail "herdr agent-exit proof mismatch: $out"
+  pass "herdr agent-exit proof: only a gone pane or a shell at rest in its foreground qualifies, background helpers included, never an agent-free reading over a running harness"
+}
+
 test_projection_seeded_prune_refuses_active_tab() {
   local dir log resp fb out status
   dir="$TMP_ROOT/projection-seeded-focus-active-refusal"; mkdir -p "$dir/responses"
@@ -4760,6 +4847,7 @@ test_create_task_closes_and_replaces_no_agent_husk
 test_create_task_closes_all_duplicate_husks_after_replacement
 test_create_task_refuses_when_preexisting_husk_tab_remains
 test_create_task_refuses_when_agent_state_ambiguous
+test_agent_exited_needs_a_gone_pane_or_a_resting_shell
 test_create_task_husk_replacement_creates_before_closing
 test_create_task_creates_and_parses_ids
 test_create_task_creates_with_no_focus_flag

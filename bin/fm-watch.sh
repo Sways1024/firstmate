@@ -53,9 +53,12 @@
 #                          than a wedge, so a frozen run is delayed but never
 #                          silenced. Unless afk is active. A genuinely busy pane
 #                          (window_is_busy true) is exempt from the above, but
-#                          only up to BUSY_TURN_MAX_SECS with no completed turn
-#                          (state/<id>.turn-ended, or the spawn record before any
-#                          turn completes); past that bound busy_turn_over_age
+#                          only up to BUSY_TURN_MAX_SECS in one turn (timed from
+#                          the later of state/<id>.turn-ended, or the spawn
+#                          record before any turn completes, and the moment the
+#                          lifecycle record entered busy); a busy verdict whose
+#                          agent the backend proves gone is not busy at all
+#                          (bin/fm-busy-lib.sh). Past that bound busy_turn_over_age
 #                          routes it through the same wedge timer, so it surfaces
 #                          with the identical "stale: ..." reason, escalation
 #                          count, and demand-deep-inspection marker, for human
@@ -177,9 +180,8 @@ STALE_ESCALATE_SECS=${FM_STALE_ESCALATE_SECS:-240}  # idle secs before a provabl
 # A busy pane is unconditional proof of liveness with no built-in duration bound,
 # so a hung foreground call can remain hidden even while its rendered busy
 # footer changes every poll. BUSY_TURN_MAX_SECS bounds how long any busy pane
-# may go with no completed turn: once its task's
-# state/<id>.turn-ended marker (or, before any turn has completed, the task's
-# spawn record) is this old, busy_turn_over_age routes the pane through the
+# may stay in one turn: once its current turn is this old (busy_turn_over_age
+# owns how the turn's start is anchored), the pane is routed through the
 # same STALE_ESCALATE_SECS-paced wedge_timer_check used for a provably-working
 # non-busy stale, so it escalates via the existing stale reason, escalation
 # counter, and demand-deep-inspection marker for human inspection only - never
@@ -443,18 +445,33 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
   esac
 }
 
-# busy_turn_over_age: 0 iff <task>'s latest completed-turn marker is at least
-# BUSY_TURN_MAX_SECS old. Ages the per-task turn-ended marker, the harness-neutral
-# signal every verified harness's turn-end hook touches; before any turn has
-# completed, ages the task's spawn record instead so a fresh task still gets a
-# bound. The caller checks that the pane is busy and routes a crossed bound
-# through the existing wedge_timer_check, never anything that touches the
-# worker itself.
+# busy_turn_over_age: 0 iff <task>'s current busy turn is at least
+# BUSY_TURN_MAX_SECS old.
+# The turn is measured from the later of two anchors.
+# The first is the per-task turn-ended marker, the harness-neutral signal every
+# verified harness's turn-end hook touches, or the task's spawn record before
+# any turn has completed.
+# The second is the moment the lifecycle record entered busy
+# (fm_busy_turn_started_at), so a worker that sat idle for longer than the
+# bound and then took a new instruction is timed from that instruction rather
+# than from its last completed turn.
+# When the busy verdict does not come from a record with a turn-start sidecar
+# (Herdr's native busy, the muse session log, the Grok fallback, or a record
+# written before the sidecar existed), only the first anchor applies, exactly
+# as before.
+# The caller checks that the pane is busy and routes a crossed bound through
+# the existing wedge_timer_check, never anything that touches the worker
+# itself.
 busy_turn_over_age() {  # <task>
-  local task=$1 f
+  local task=$1 f age started now
   f="$STATE/$task.turn-ended"
   [ -e "$f" ] || f="$STATE/$task.meta"
-  [ "$(age_of "$f")" -ge "$BUSY_TURN_MAX_SECS" ]
+  age=$(age_of "$f")
+  if [ -n "$task" ] && started=$(fm_busy_turn_started_at "$STATE" "$task"); then
+    now=$(date +%s)
+    [ $((now - started)) -lt "$age" ] && age=$((now - started))
+  fi
+  [ "$age" -ge "$BUSY_TURN_MAX_SECS" ]
 }
 
 # Absorb a stale pane under a declared external-wait pause (paused:) or a

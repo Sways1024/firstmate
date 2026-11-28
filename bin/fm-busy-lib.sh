@@ -5,11 +5,12 @@
 # (2026-07-28): each harness adapter reports turn lifecycle through a
 # machine-readable semantic source it owns, classification always exposes
 # which source produced it, and missing, malformed, stale, unsupported, or
-# unverified semantic data is UNKNOWN - never idle. Endpoint death is the only
-# process-level override and yields dead, never busy. Child processes, CPU,
-# process sleep state, marker mtimes, and the old global UI-regex OR are not
-# state signals here; state/<id>.turn-ended files remain wake NOTIFICATIONS
-# owned by the watcher, not current-state truth.
+# unverified semantic data is UNKNOWN - never idle.
+# Endpoint death and an agent process the backend proves gone are the only
+# process-level overrides, and both yield dead, never busy.
+# Child processes, CPU, process sleep state, marker mtimes, and the old global
+# UI-regex OR are not state signals here; state/<id>.turn-ended files remain
+# wake NOTIFICATIONS owned by the watcher, not current-state truth.
 #
 # Record file: state/<id>.busy-state - exactly one line, atomically replaced
 # by bin/fm-busy-event.sh (the only writer):
@@ -23,6 +24,18 @@
 # (read records). seq is a strictly increasing integer per gen, advanced
 # under the writer's lock, so an out-of-order apply can never regress a
 # newer record.
+#
+# Turn-start sidecar: state/<id>.busy-since - one line written by the same
+# locked write whenever a record enters busy from any other state (or from no
+# record), and removed by every write that leaves busy:
+#
+#   v1 gen=<token> seq=<uint> ts=<epoch>
+#
+# Its seq and ts are those of the record that entered busy, so a later busy
+# event inside the same turn (a queued prompt, an OpenCode retry, a Pi
+# auto-retry) never moves it.
+# fm_busy_turn_started_at is its only reader and answers only for the current
+# busy record of the same gen.
 #
 # Semantic sources written by adapters (fm_busy_sources_for_harness owns the
 # per-harness trust table; a record whose source is not trusted for the
@@ -39,8 +52,8 @@
 #   fm-interrupt     a firstmate-controlled interruption of the worker
 #   fm-recovery      a documented recovery reset after relaunch
 # Classifier-only sources (never written into a record):
-#   endpoint-gone, herdr-native, grok-regex, muse-session-log, missing,
-#   malformed, gen-mismatch, source-mismatch, kimi-unverified,
+#   endpoint-gone, agent-exited, herdr-native, grok-regex, muse-session-log,
+#   missing, malformed, gen-mismatch, source-mismatch, kimi-unverified,
 #   codex-unverified, capture-failed, no-target, busy-contradicted
 #
 # Staleness bound on busy records (busy-contradicted): a trusted busy record
@@ -64,6 +77,15 @@
 #      muse session-log pull source, then the Grok-only temporary regex fallback
 #      classifies a grok task from its rendered tail, then unknown missing
 #   5. malformed, stale, or untrusted records -> unknown, never a fallback
+#   6. a busy verdict from any arm above whose endpoint the backend proves
+#      holds no agent process (fm_backend_agent_exited)  -> dead agent-exited
+# Step 6 exists because an agent that dies mid-turn without its closing event
+# (a crash, a kill, or memory-pressure termination skips Claude's SessionEnd)
+# leaves its record busy forever, and a busy verdict hides a pane from stale
+# detection.
+# It runs only on a busy verdict, and only a proof of an agent-free endpoint
+# overrides; an alive, ambiguous, unreadable, or unverified probe keeps the
+# busy verdict exactly as before.
 # The Grok arm is the ONLY rendered-text classification that survives the
 # redesign, because Grok's structured lifecycle was not credited-live-verified
 # in the approved audit; it is scoped to harness=grok and can never classify
@@ -155,6 +177,10 @@ fm_busy_record_path() {  # <state-dir> <id>
 
 fm_busy_gen_path() {  # <state-dir> <id>
   printf '%s/%s.busy-gen' "$1" "$2"
+}
+
+fm_busy_since_path() {  # <state-dir> <id>
+  printf '%s/%s.busy-since' "$1" "$2"
 }
 
 # fm_busy_token_valid: conservative token charset shared by gen, source, and
@@ -266,6 +292,48 @@ fm_busy_record_read() {  # <state-dir> <id>
     return 1
   fi
   printf '%s %s %s %s %s' "$r_state" "$r_source" "$r_event" "$r_seq" "$r_ts"
+}
+
+# fm_busy_turn_started_at: print the epoch at which the task's CURRENT busy
+# turn began, read from the turn-start sidecar (see header).
+# It answers only when the record is a valid busy record of the armed gen and
+# the sidecar names that same gen at a seq no later than the record's own.
+# A sidecar from an earlier incarnation, a missing or malformed sidecar, a
+# record that is not busy, and a start later than now (a clock that stepped
+# back) all fail with no output, so callers keep their previous anchor.
+fm_busy_turn_started_at() {  # <state-dir> <id>
+  local state=$1 id=$2 out r_state r_seq gen f line extra ver now field
+  local s_gen='' s_seq='' s_ts=''
+  out=$(fm_busy_record_read "$state" "$id") || return 1
+  r_state=${out%% *}
+  [ "$r_state" = busy ] || return 1
+  # out is "<state> <source> <event> <seq> <ts>".
+  r_seq=${out% *}
+  r_seq=${r_seq##* }
+  gen=$(fm_busy_current_gen "$state" "$id") || return 1
+  f=$(fm_busy_since_path "$state" "$id")
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  # shellcheck disable=SC2034 # extra exists only to prove the sidecar is one line
+  { IFS= read -r line && ! IFS= read -r extra; } < "$f" 2>/dev/null || return 1
+  local -a fields
+  IFS=' ' read -r -a fields <<< "$line"
+  ver=${fields[0]:-}
+  [ "$ver" = "$FM_BUSY_LIB_VERSION" ] || return 1
+  for field in "${fields[@]:1}"; do
+    case "$field" in
+      gen=*) s_gen=${field#gen=} ;;
+      seq=*) s_seq=${field#seq=} ;;
+      ts=*) s_ts=${field#ts=} ;;
+      *) return 1 ;;
+    esac
+  done
+  [ "$s_gen" = "$gen" ] || return 1
+  case "$s_seq" in ''|*[!0-9]*) return 1 ;; esac
+  case "$s_ts" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$s_seq" -le "$r_seq" ] || return 1
+  now=$(date +%s)
+  [ "$s_ts" -le "$now" ] || return 1
+  printf '%s' "$s_ts"
 }
 
 # Portable file mtime in epoch seconds; platform-detected, never the
@@ -612,13 +680,31 @@ fm_busy_grok_tail_busy() {
     | grep -qiE "${FM_BUSY_REGEX:-${FM_TMUX_GROK_BUSY_REGEX_DEFAULT:-Ctrl\\+c:cancel}}"
 }
 
-# fm_busy_classify: semantic classification for a task whose endpoint the
-# caller has already established as present. Prints "<verdict> <source>":
-# busy|idle|unknown plus the producing source (see header). Never probes
-# process state. <tail40> is optional pre-captured plain output used only by
-# the Grok arm; when absent the Grok arm captures through fm_backend_capture
-# if available, else reports unknown capture-failed.
+# fm_busy_classify: classification for a task whose endpoint the caller has
+# already established as present.
+# Prints "<verdict> <source>": busy|idle|unknown|dead plus the producing
+# source (see header).
+# The semantic arms decide busy, idle, or unknown without probing process
+# state; only a busy verdict is then checked against the backend's proof of an
+# agent-free endpoint (header precedence step 6), which is the only way this
+# prints dead.
+# <tail40> is optional pre-captured plain output used only by the Grok arm;
+# when absent the Grok arm captures through fm_backend_capture if available,
+# else reports unknown capture-failed.
 fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
+  local verdict
+  verdict=$(fm_busy_classify_semantic "$@")
+  if [ "${verdict%% *}" = busy ] && command -v fm_backend_agent_exited >/dev/null 2>&1 \
+    && fm_backend_agent_exited "$1" "$2" 2>/dev/null; then
+    printf 'dead agent-exited'
+    return 0
+  fi
+  printf '%s' "$verdict"
+}
+
+# fm_busy_classify_semantic: the semantic arms of fm_busy_classify (header
+# precedence steps 2-5), which never probe process state.
+fm_busy_classify_semantic() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
   local backend=$1 target=$2 harness=$3 id=$4 state=$5 tail40=${6-}
   local out rc r_state r_source r_ts native log
   case "$harness" in
@@ -711,9 +797,9 @@ fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
   printf 'unknown missing'
 }
 
-# fm_busy_classify_live: fm_busy_classify behind the one process-level
-# override - a gone endpoint is dead, never busy. Requires fm-backend.sh to
-# be sourced for fm_backend_target_exists.
+# fm_busy_classify_live: fm_busy_classify behind the endpoint-presence
+# override - a gone endpoint is dead, never busy.
+# Requires fm-backend.sh to be sourced for fm_backend_target_exists.
 fm_busy_classify_live() {  # <backend> <target> <harness> <id> <state-dir> [expected-label]
   local backend=$1 target=$2 harness=$3 id=$4 state=$5 label=${6-}
   if [ -z "$target" ]; then

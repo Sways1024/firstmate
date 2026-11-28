@@ -6,9 +6,12 @@
 # explicit source attribution; missing, malformed, stale (gen-mismatch), and
 # untrusted (source-mismatch) semantic data classify unknown - never idle;
 # adapter isolation (one adapter's writer or Grok's regex can never classify
-# another adapter); endpoint death is the only process-level override and
-# yields dead, never busy; converted adapters never classify from rendered
-# footer text. All hermetic over temp dirs; no real agent session is invoked.
+# another adapter); endpoint death and a backend-proven agent exit are the only
+# process-level overrides and yield dead, never busy, and the agent-exit
+# override touches busy verdicts only; the turn-start sidecar records when the
+# current busy turn began and never moves inside a turn; converted adapters
+# never classify from rendered footer text.
+# All hermetic over temp dirs; no real agent session is invoked.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -289,7 +292,123 @@ test_dead_endpoint_overrides() {
   out=$(fm_busy_classify_live tmux '' claude t1 "$state")
   [ "$out" = "unknown no-target" ] || fail "empty target must classify unknown, got '$out'"
   unset -f fm_backend_target_exists
-  pass "endpoint death is the only process-level override and yields dead, never busy"
+  pass "a gone endpoint classifies dead endpoint-gone, never busy"
+}
+
+# The second process-level override: a busy verdict whose endpoint the backend
+# proves holds no agent process classifies dead, because an agent that dies
+# mid-turn without its closing event otherwise stays busy forever.
+# The backend proof is stubbed here; the real tmux and Herdr proofs have their
+# own suites (tests/fm-tmux-agent-liveness.test.sh, tests/fm-backend-herdr.test.sh).
+test_agent_exited_overrides_busy_only() {
+  local state gen out calls
+  state=$(new_state_dir agent-exited)
+  calls="$TMP_ROOT/agent-exited/probe.calls"
+  : > "$calls"
+  # shellcheck disable=SC2329 # invoked indirectly through fm_busy_classify
+  fm_backend_agent_exited() { printf '%s %s\n' "$1" "$2" >> "$calls"; [ "$FAKE_EXITED" = 1 ]; }
+  gen=$("$EV" arm "$state" t1)
+  "$EV" apply "$state" t1 busy --gen "$gen" --source claude-hook --event user-prompt-submit
+  FAKE_EXITED=1
+  out=$(fm_busy_classify tmux w1 claude t1 "$state")
+  [ "$out" = "dead agent-exited" ] || fail "a busy record over a proven agent-free endpoint must classify dead, got '$out'"
+  [ "$(cat "$calls")" = "tmux w1" ] || fail "the override must ask the backend about the task's own endpoint, got '$(cat "$calls")'"
+  if fm_busy_is_busy tmux w1 claude t1 "$state"; then
+    fail "the boolean view must not read an exited agent as busy"
+  fi
+  FAKE_EXITED=0
+  out=$(fm_busy_classify tmux w1 claude t1 "$state")
+  [ "$out" = "busy claude-hook" ] || fail "without a proven exit a busy record must stay busy, got '$out'"
+  # The override answers busy verdicts only: an idle or unknown verdict is never
+  # probed, so its classification and its cost are exactly as before.
+  FAKE_EXITED=1
+  : > "$calls"
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event stop
+  out=$(fm_busy_classify tmux w1 claude t1 "$state")
+  [ "$out" = "idle claude-hook" ] || fail "an idle record must keep its idle verdict, got '$out'"
+  printf 'garbage\n' > "$state/t1.busy-state"
+  out=$(fm_busy_classify tmux w1 claude t1 "$state")
+  [ "$out" = "unknown malformed" ] || fail "an unknown verdict must stay unknown, got '$out'"
+  out=$(fm_busy_classify tmux w1 codex t2 "$state")
+  [ "$out" = "unknown codex-unverified" ] || fail "an unverified harness must stay unknown, got '$out'"
+  [ ! -s "$calls" ] || fail "a non-busy verdict probed the backend: $(cat "$calls")"
+  # Every busy arm is covered, not just the record: Herdr's native busy with no
+  # record of its own is overridden the same way.
+  # shellcheck disable=SC2329 # invoked indirectly through fm_busy_classify
+  fm_backend_busy_state() { printf busy; }
+  out=$(fm_busy_classify herdr s:p claude t3 "$state")
+  [ "$out" = "dead agent-exited" ] || fail "a native busy verdict over a proven agent-free pane must classify dead, got '$out'"
+  unset -f fm_backend_agent_exited fm_backend_busy_state
+  pass "a busy verdict whose agent the backend proves gone classifies dead agent-exited; idle and unknown are never probed"
+}
+
+# --- turn-start sidecar ---------------------------------------------------------
+
+# Rewrite the sidecar's ts in place, keeping the writer's own gen and seq, so a
+# case can tell a kept turn start from one the next write moved.
+backdate_turn_start() {  # <state-dir> <id> <epoch>
+  local f="$1/$2.busy-since" line
+  IFS= read -r line < "$f" || fail "no turn-start sidecar to backdate"
+  printf '%s ts=%s\n' "${line% ts=*}" "$3" > "$f"
+}
+
+test_turn_start_sidecar_lifecycle() {
+  local state gen out rec_ts
+  state=$(new_state_dir turn-start)
+  gen=$("$EV" arm "$state" t1)
+  out=$(fm_busy_turn_started_at "$state" t1) || fail "an armed busy seed must report when its turn began"
+  rec_ts=$(fm_busy_record_read "$state" t1 | awk '{print $5}')
+  [ "$out" = "$rec_ts" ] || fail "the seeded turn must start at the seed record's own ts ($rec_ts), got '$out'"
+  # A busy event inside the same turn (a queued prompt, an OpenCode retry, a Pi
+  # auto-retry) must not move the start, or a retry storm could hide forever.
+  backdate_turn_start "$state" t1 1000
+  "$EV" apply "$state" t1 busy --gen "$gen" --source claude-hook --event user-prompt-submit
+  out=$(fm_busy_turn_started_at "$state" t1) || fail "a busy-to-busy event lost the turn start"
+  [ "$out" = 1000 ] || fail "a busy-to-busy event moved the turn start to '$out'"
+  # Leaving busy clears it, and the next busy turn starts afresh at its own write.
+  "$EV" apply "$state" t1 idle --gen "$gen" --source claude-hook --event stop
+  [ ! -e "$state/t1.busy-since" ] || fail "leaving busy left the turn-start sidecar behind"
+  if fm_busy_turn_started_at "$state" t1 >/dev/null; then
+    fail "an idle record must not report a turn start"
+  fi
+  "$EV" apply "$state" t1 busy --gen "$gen" --source claude-hook --event user-prompt-submit
+  out=$(fm_busy_turn_started_at "$state" t1) || fail "a new busy turn did not record its start"
+  rec_ts=$(fm_busy_record_read "$state" t1 | awk '{print $5}')
+  [ "$out" = "$rec_ts" ] || fail "the new turn must start at its own record's ts ($rec_ts), got '$out'"
+  grep -q "^v1 gen=$gen seq=4 ts=$rec_ts\$" "$state/t1.busy-since" \
+    || fail "the turn-start sidecar does not bind the entering record: $(cat "$state/t1.busy-since")"
+  "$EV" apply "$state" t1 unknown --gen "$gen" --source fm-recovery --event reset
+  [ ! -e "$state/t1.busy-since" ] || fail "an unknown write left the turn-start sidecar behind"
+  "$EV" apply "$state" t1 busy --gen "$gen" --source claude-hook --event user-prompt-submit
+  "$EV" retire "$state" t1 --gen "$gen" || fail "retire failed"
+  [ ! -e "$state/t1.busy-since" ] || fail "retire left the turn-start sidecar behind"
+  "$EV" arm "$state" t2 --state idle --source fm-recovery --event reset >/dev/null
+  [ ! -e "$state/t2.busy-since" ] || fail "a non-busy arm wrote a turn-start sidecar"
+  pass "the turn-start sidecar records when a record enters busy, survives busy events inside the turn, and clears on leaving busy"
+}
+
+test_turn_start_reader_answers_only_its_own_busy_record() {
+  local state gen other now
+  state=$(new_state_dir turn-start-reader)
+  gen=$("$EV" arm "$state" t1)
+  now=$(date +%s)
+  fm_busy_turn_started_at "$state" t1 >/dev/null || fail "precondition: a fresh busy seed reports its start"
+  printf 'v1 gen=g0.other seq=1 ts=%s\n' "$now" > "$state/t1.busy-since"
+  if fm_busy_turn_started_at "$state" t1 >/dev/null; then fail "a sidecar from another incarnation answered"; fi
+  printf 'v1 gen=%s seq=9 ts=%s\n' "$gen" "$now" > "$state/t1.busy-since"
+  if fm_busy_turn_started_at "$state" t1 >/dev/null; then fail "a sidecar newer than the record answered"; fi
+  printf 'v1 gen=%s seq=1 ts=%s\n' "$gen" "$((now + 3600))" > "$state/t1.busy-since"
+  if fm_busy_turn_started_at "$state" t1 >/dev/null; then fail "a turn start in the future answered"; fi
+  for other in "v1 gen=$gen seq=1 ts=x" "v1 gen=$gen seq=1" "v2 gen=$gen seq=1 ts=$now" \
+    "v1 gen=$gen seq=1 ts=$now extra=1"; do
+    printf '%s\n' "$other" > "$state/t1.busy-since"
+    if fm_busy_turn_started_at "$state" t1 >/dev/null; then fail "a malformed sidecar answered: $other"; fi
+  done
+  printf 'v1 gen=%s seq=1 ts=%s\nv1 gen=%s seq=1 ts=%s\n' "$gen" "$now" "$gen" "$now" > "$state/t1.busy-since"
+  if fm_busy_turn_started_at "$state" t1 >/dev/null; then fail "a two-line sidecar answered"; fi
+  rm -f "$state/t1.busy-since"
+  if fm_busy_turn_started_at "$state" t1 >/dev/null; then fail "a busy record with no sidecar answered"; fi
+  pass "the turn-start reader answers only for the current busy record of the same incarnation"
 }
 
 test_herdr_native_busy_only() {
@@ -429,6 +548,9 @@ test_grok_regex_isolated
 test_codex_unverified_gate
 test_kimi_unverified_gate
 test_dead_endpoint_overrides
+test_agent_exited_overrides_busy_only
+test_turn_start_sidecar_lifecycle
+test_turn_start_reader_answers_only_its_own_busy_record
 test_herdr_native_busy_only
 test_record_read_leaves_caller_shell_intact
 test_busy_record_contradicted_by_later_status_is_unknown

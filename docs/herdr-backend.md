@@ -260,6 +260,9 @@ This prevents closing the workspace's last tab before a replacement exists.
 
 The generic Herdr agent-liveness probe reuses the same classifier.
 A structurally gone pane becomes `missing`, a restored agent-less shell becomes `dead`, a registered agent becomes `alive`, and an unexpected read becomes `unreadable`.
+An agent-less reading reflects only the harnesses Herdr's own detection recognizes, and Herdr 0.8.0's built-in supported-agent list omits Muse, so a live Muse pane can read agent-less.
+The agent-exit proof that lets `bin/fm-busy-lib.sh` turn a busy verdict dead therefore accepts a gone pane on its own but an agent-less pane only when one foreground reading shows the pane's own shell at rest, owning the foreground and running nothing.
+That reading allows the shell's persistent background helpers, which would fail forever the stricter lone, childless idle-shell proof that the focus-safe removal path uses, while a running agent of any harness takes the foreground and fails it, and every ambiguous or unreadable reading fails it too.
 Unlike tmux process-name inspection, native registration can classify Pi without guessing from a generic interpreter name.
 
 The session-start sweep uses this probe.
