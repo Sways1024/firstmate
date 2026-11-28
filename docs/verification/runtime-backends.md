@@ -612,7 +612,8 @@ The same test against the watcher before this guard failed at the first re-arm, 
 
 ### Exited agent behind a busy record
 
-A real Claude worker killed mid-turn was verified on 2026-11-28 with Herdr 0.8.0, Claude Code 2.1.332, and `claude-haiku-5-5` on macOS, in a guarded `fm-lab-` session whose teardown tripwire passed:
+A real Claude worker killed mid-turn was verified on 2026-11-28 with Herdr 0.8.0, Claude Code 2.1.332, and `claude-haiku-5-5` on macOS, in a guarded `fm-lab-` session whose teardown tripwire passed.
+The run below is the rerun made that day against the final agent-exit proof, the shell-at-rest foreground reading (`fm_backend_herdr_pane_foreground_state` printing `rest`), and all three cases passed:
 
 ```sh
 FM_WATCH_EXITED_AGENT_HERDR_E2E=1 HERDR_LAB_HELPER=bin/fm-herdr-lab.sh \
@@ -628,8 +629,8 @@ ok - real Claude on Herdr: crew state reports the exited agent instead of workin
 evidence: claude 2.1.332 (Claude Code), model claude-haiku-5-5, surfaced 34s after the kill, crew state: state: unknown · source: pane · harness state unavailable (dead agent-exited)
 ```
 
-While the worker was busy in a foreground tool call, Herdr's `agent get` reported it `working`, so the agent-exit proof refused and the watcher raised nothing across a 62-second round.
-After `SIGKILL` of the exact Claude process named by the lab pane's process information, the record stayed `busy source=claude-hook event=user-prompt-submit`, `agent get` answered `agent_not_found`, and the pane passed the strict idle-shell sample, which is stricter than the shell-at-rest foreground reading the agent-exit proof now uses.
+While the worker was busy in a foreground tool call, Herdr's `agent get` reported it `working`, so the agent-exit proof refused and the watcher raised nothing across a 63-second round.
+After `SIGKILL` of the exact Claude process named by the lab pane's process information, the record stayed `busy source=claude-hook event=user-prompt-submit`, `agent get` answered `agent_not_found`, and the pane's own shell read at rest in its foreground, so the agent-exit proof accepted the pane and the watcher surfaced the worker 34 seconds after the kill.
 A mid-turn `/exit` confirmed through Claude Code's background-work dialog did run `SessionEnd` and recorded idle in the same lab, which is why the test kills the process rather than typing `/exit`.
 The same test against the watcher before the agent-exit override, with only its proof assertion removed, did not surface the killed worker within its 300-second window.
 
