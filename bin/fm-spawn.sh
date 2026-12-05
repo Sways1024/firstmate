@@ -2370,12 +2370,14 @@ if [ "$KIND" != secondmate ]; then
       mkdir -p "$WT/.claude"
       busy_cmd_prefix="$(shell_quote "$FM_ROOT/bin/fm-busy-event.sh") apply $(shell_quote "$STATE_REAL") $(shell_quote "$ID")"
       busy_suffix="--gen $(shell_quote "$BUSY_GEN") --source claude-hook"
-      j_submit=$(json_escape "$busy_cmd_prefix busy $busy_suffix --event user-prompt-submit 2>/dev/null || true")
-      # Stop and StopFailure share bin/fm-claude-turnend-event.sh, which also
-      # touches the turn-ended notification and turns an API-error turn end
-      # into a keyed model-error blocker the watcher wakes on.
+      # UserPromptSubmit, Stop, and StopFailure share
+      # bin/fm-claude-turnend-event.sh, which also touches the turn-ended
+      # notification, turns an API-error turn end into a keyed model-error
+      # blocker the watcher wakes on, and closes that blocker when the next
+      # turn starts.
       turnend_cmd_prefix="$(shell_quote "$FM_ROOT/bin/fm-claude-turnend-event.sh")"
       turnend_cmd_args="$(shell_quote "$STATE_REAL") $(shell_quote "$ID") $(shell_quote "$TURNEND") $(shell_quote "$BUSY_GEN")"
+      j_submit=$(json_escape "$turnend_cmd_prefix submit $turnend_cmd_args 2>/dev/null || true")
       j_stop=$(json_escape "$turnend_cmd_prefix stop $turnend_cmd_args 2>/dev/null || true")
       j_stopfail=$(json_escape "$turnend_cmd_prefix stop-failure $turnend_cmd_args 2>/dev/null || true")
       j_sessionend=$(json_escape "$busy_cmd_prefix idle $busy_suffix --event session-end 2>/dev/null || true")

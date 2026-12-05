@@ -218,22 +218,90 @@ test_secondmate_reports_to_parent_instead_of_alerting() {
   pass "a second mate reports its outage on the parent channel and never alerts locally"
 }
 
-test_alarm_rate_limit_and_recovery() {
+test_alarm_rate_limit_survives_recovery() {
   local state log
   state="$TMP_ROOT/ratelimit/state"
   mkdir -p "$state"
   log="$TMP_ROOT/ratelimit.log"
   FM_WEDGE_ALARM_LOG="$log" FM_HOME="$TMP_ROOT/ratelimit" bash -c '
     . "$1/bin/fm-outage-lib.sh"
-    fm_outage_alarm "$2" "one"
-    fm_outage_alarm "$2" "two"
-    fm_outage_alarm_recovered "$2" "back"
-    fm_outage_alarm "$2" "three"
+    fm_outage_alarm "$2" "one" primary
+    fm_outage_alarm "$2" "two" status-sm-a
+    fm_outage_alarm_recovered "$2" "back-sm-a" status-sm-a
+    fm_outage_alarm_recovered "$2" "back" primary
+    fm_outage_alarm_recovered "$2" "back-again" primary
+    fm_outage_alarm "$2" "three" primary
+    fm_outage_alarm_recovered "$2" "back-three" primary
+    FM_OUTAGE_ALARM_INTERVAL_SECS=0 fm_outage_alarm "$2" "four" primary
   ' _ "$ROOT" "$state"
-  [ "$(cut -f2 "$log" | tr '\n' ' ')" = "one back three " ] \
-    || fail "outage alerts must rate-limit and a recovery must re-open them: $(cat "$log")"
+  [ "$(cut -f2 "$log" | tr '\n' ' ')" = "one back four " ] \
+    || fail "outage alerts must stay rate-limited across a recovery, and only a posted alert owes a recovery: $(cat "$log")"
   grep -q $'\tback\tfirstmate: model answering again$' "$log" || fail "the recovery alert lacks its title"
-  pass "outage alerts are rate-limited, and a recovery alert always fires and re-opens them"
+  pass "outage alerts stay rate-limited across recoveries, and a recovery alert fires once, only for a posted outage alert"
+}
+
+# A model that fails, answers, and fails again must not post an alert pair per
+# cycle: the 30-minute limit covers the whole flapping run.
+test_flapping_model_posts_one_alert_pair() {
+  local dir log rc n
+  dir=$(make_primary_dir "$TMP_ROOT/flapping")
+  log="$TMP_ROOT/flapping.log"
+  : > "$log"
+  export FM_WEDGE_ALARM_LOG="$log"
+  for n in 1 2 3; do
+    rc=0
+    run_hook "$dir" "$(payload overloaded)" >/dev/null || rc=$?
+    expect_code 0 "$rc" "failure $n in an idle home must not probe"
+    FM_HOME="$dir" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_recover "$1" "$1/state"' _ "$dir" \
+      || fail "recovery $n found no outage record"
+  done
+  [ "$(wc -l < "$log")" -eq 2 ] || fail "a flapping model must post one outage and one recovery alert: $(cat "$log")"
+  [ "$(cut -f3 "$log" | tr '\n' '|')" = 'firstmate: model outage|firstmate: model answering again|' ] \
+    || fail "the alert pair is out of order: $(cat "$log")"
+  unset FM_WEDGE_ALARM_LOG
+  pass "a flapping model posts one outage and recovery alert pair per rate-limit window"
+}
+
+# A record whose last failure is older than twice the probe cap outlived its
+# outage (the home moved off Claude, or its session died). The next failure is
+# a new episode: it alerts, reports to the parent, and probes at the base wait.
+test_finished_record_starts_a_fresh_episode() {
+  local dir parent sm log out rc start elapsed old since
+  dir=$(make_primary_dir "$TMP_ROOT/finished")
+  with_work "$dir"
+  log="$TMP_ROOT/finished.log"
+  : > "$log"
+  export FM_WEDGE_ALARM_LOG="$log"
+  export FM_OUTAGE_PROBE_BASE_SECS=1 FM_OUTAGE_PROBE_MAX_SECS=30
+  old=$(( $(date +%s) - 3600 ))
+  printf 'v1 error=rate_limit since=%s last=%s count=7\n' "$old" "$old" > "$dir/state/.model-outage"
+  FM_HOME="$dir" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_active "$1/state"' _ "$dir" \
+    && fail "a finished outage record must not read as an active outage"
+
+  rc=0
+  start=$SECONDS
+  out=$(run_hook "$dir" "$(payload rate_limit)") || rc=$?
+  elapsed=$((SECONDS - start))
+  expect_code 2 "$rc" "a new episode with supervision need must probe: $out"
+  assert_contains "$out" "failure 1 of this outage" "a new episode must restart the failure count"
+  [ "$elapsed" -lt 10 ] || fail "a new episode's first probe must wait the base backoff, waited ${elapsed}s"
+  grep -q 'count=1$' "$dir/state/.model-outage" || fail "a new episode must restart at count=1: $(cat "$dir/state/.model-outage")"
+  since=$(sed -n 's/.* since=\([0-9]*\) .*/\1/p' "$dir/state/.model-outage")
+  [ "${since:-0}" -gt "$old" ] || fail "a new episode must restart its since: $(cat "$dir/state/.model-outage")"
+  [ "$(wc -l < "$log")" -eq 1 ] || fail "a new episode must raise its outage alert again: $(cat "$log")"
+  FM_HOME="$dir" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_active "$1/state"' _ "$dir" \
+    || fail "a just-recorded failure must read as an active outage"
+
+  parent="$TMP_ROOT/finished-parent"
+  mkdir -p "$parent/state"
+  sm=$(make_secondmate_dir "$TMP_ROOT/finished-sm" local "$parent")
+  printf 'v1 error=rate_limit since=%s last=%s count=4\n' "$old" "$old" > "$sm/state/.model-outage"
+  run_hook "$sm" "$(payload rate_limit)" >/dev/null || true
+  grep -q '^blocked \[key=model-outage\]: second mate sm-outage-1 stopped on a model API error (rate_limit)' \
+    "$parent/state/sm-outage-1.status" 2>/dev/null \
+    || fail "a second mate's new episode must raise its parent blocker again"
+  unset FM_WEDGE_ALARM_LOG FM_OUTAGE_PROBE_BASE_SECS FM_OUTAGE_PROBE_MAX_SECS
+  pass "a finished outage record reads as inactive, and the next failure starts a new episode"
 }
 
 # The watcher hands every changed status file to fm_outage_signal_scan.
@@ -251,10 +319,19 @@ test_signal_scan_alerts_in_main_home_and_forwards_from_secondmate() {
     fm_outage_signal_scan "$2" "$2/state" "$2/state/w1.status" "$2/state/w2.status" "$2/state/w1.turn-ended"
     rm -f "$2/state/.model-outage-alarm"
     fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-x.status"
+    printf "resolved [key=model-outage]: second mate sm-x answers again\n" >> "$2/state/sm-x.status"
+    fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-x.status"
+    printf "blocked [key=model-outage]: second mate sm-y stopped on a model API error (rate_limit)\n" > "$2/state/sm-y.status"
+    fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-y.status"
+    printf "resolved [key=model-outage]: second mate sm-y answers again\n" >> "$2/state/sm-y.status"
+    fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-y.status"
   ' _ "$ROOT" "$main"
-  [ "$(wc -l < "$log")" -eq 2 ] || fail "the main home must alert once per outage line: $(cat "$log")"
+  [ "$(wc -l < "$log")" -eq 3 ] || fail "the main home must alert once per posted outage and its recovery: $(cat "$log")"
   grep -q $'\tworker w1: model API error (rate_limit)' "$log" || fail "worker alert missing: $(cat "$log")"
   grep -q $'\tsecond mate sm-x stopped on a model API error' "$log" || fail "child second mate alert missing: $(cat "$log")"
+  grep -q $'\tsecond mate sm-x answers again\tfirstmate: model answering again$' "$log" \
+    || fail "a child second mate's recovery must follow its posted outage alert: $(cat "$log")"
+  grep -q 'sm-y' "$log" && fail "a rate-limited child outage must owe no recovery alert: $(cat "$log")"
 
   parent="$TMP_ROOT/scan-parent"
   mkdir -p "$parent/state"
@@ -280,7 +357,9 @@ test_primary_failure_records_alerts_once_and_probes_with_backoff
 test_probe_is_single_flight_and_yields_to_recovery
 test_idle_home_records_and_alerts_without_probing
 test_secondmate_reports_to_parent_instead_of_alerting
-test_alarm_rate_limit_and_recovery
+test_alarm_rate_limit_survives_recovery
+test_flapping_model_posts_one_alert_pair
+test_finished_record_starts_a_fresh_episode
 test_signal_scan_alerts_in_main_home_and_forwards_from_secondmate
 
 echo "all fm-claude-stop-failure tests passed"

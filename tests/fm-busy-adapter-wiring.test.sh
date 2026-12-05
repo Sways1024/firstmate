@@ -313,7 +313,8 @@ test_claude_hooks_stale_incarnation_harmless() {
 # A Claude worker whose turn ends on an API error (StopFailure: a usage or rate
 # limit, billing, overload, ...) is stopped, not finished: the hook must wake
 # the watcher, name the error class in the lifecycle record and a keyed
-# blocker, and let the next completed turn close that blocker.
+# blocker, and let the next turn close that blocker as it starts, so a status
+# line the worker writes during that turn stays its last line.
 test_claude_stop_failure_names_the_model_error() {
   local rec id=busy-cl-3 out state settings status
   rec=$(make_spawn_case claude-stop-failure claude "$id")
@@ -341,12 +342,24 @@ test_claude_stop_failure_names_the_model_error() {
   out=$(fm_busy_stop_failure "$state" "$id") || fail "a hostile error value must still record a model-error stop"
   [ "${out%% *}" = unknown ] || fail "an unsafe error value must read as unknown, got '$out'"
 
-  run_claude_hook "$settings" UserPromptSubmit
   run_claude_hook "$settings" Stop || fail "Stop hook command failed"
-  fm_busy_stop_failure "$state" "$id" >/dev/null && fail "a completed turn must clear the model-error stop"
-  [ "$(tail -1 "$status")" = 'resolved [key=model-error]: the model answered again and the turn completed' ] \
-    || fail "the next completed turn must resolve the open model-error blocker: $(tail -1 "$status")"
+  grep -q '^resolved \[key=model-error\]' "$status" \
+    && fail "a Stop must not append a model-error resolution: $(cat "$status")"
+
+  out=$(run_claude_hook "$settings" UserPromptSubmit) || fail "UserPromptSubmit hook command failed"
+  [ -z "$out" ] || fail "UserPromptSubmit must print nothing, because Claude adds its stdout to the prompt: $out"
+  out=$(classify claude "$id" "$state")
+  [ "$out" = "busy claude-hook" ] || fail "UserPromptSubmit must still open the turn, got '$out'"
+  [ "$(grep -c '^resolved \[key=model-error\]' "$status")" -eq 1 ] \
+    || fail "the next turn must append exactly one model-error resolution: $(cat "$status")"
+  [ "$(tail -1 "$status")" = 'resolved [key=model-error]: the worker was steered into a new turn; a further model error reopens this blocker' ] \
+    || fail "the next turn must resolve the open model-error blocker as it starts: $(tail -1 "$status")"
+  printf 'done: PR #7 opened\n' >> "$status"
   run_claude_hook "$settings" Stop || fail "second Stop hook command failed"
+  fm_busy_stop_failure "$state" "$id" >/dev/null && fail "a completed turn must clear the model-error stop"
+  [ "$(tail -1 "$status")" = 'done: PR #7 opened' ] \
+    || fail "the worker's own line from that turn must stay last: $(tail -1 "$status")"
+  run_claude_hook "$settings" UserPromptSubmit || fail "third UserPromptSubmit hook command failed"
   [ "$(grep -c '^resolved \[key=model-error\]' "$status")" -eq 1 ] \
     || fail "a closed model-error blocker must not be resolved twice"
 
@@ -355,7 +368,10 @@ test_claude_stop_failure_names_the_model_error() {
   run_claude_hook "$settings" StopFailure '{"error":"overloaded"}' \
     || fail "a stale-gen StopFailure hook must still exit 0"
   [ ! -s "$status" ] || fail "a stale-gen StopFailure must not write a blocker: $(cat "$status")"
-  pass "claude StopFailure names the model error, wakes the watcher with a keyed blocker, and the next turn resolves it"
+  printf 'blocked [key=model-error]: model API error (overloaded) ended the turn; steer the worker to continue once the model answers again\n' > "$status"
+  run_claude_hook "$settings" UserPromptSubmit || fail "a stale-gen UserPromptSubmit hook must still exit 0"
+  [ "$(wc -l < "$status")" -eq 1 ] || fail "a stale-gen UserPromptSubmit must not resolve a blocker: $(cat "$status")"
+  pass "claude StopFailure names the model error, wakes the watcher with a keyed blocker, and the next turn resolves it as it starts"
 }
 
 test_codex_unverified_until_a_semantic_source_exists() {

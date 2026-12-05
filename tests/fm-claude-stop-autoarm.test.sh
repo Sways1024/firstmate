@@ -645,15 +645,26 @@ test_active_in_marked_secondmate_home() {
   pass "auto-arm: active in a marked secondmate home"
 }
 
+# Post this home's outage alert for its own episode through the outage
+# library, as the StopFailure hook does on an episode's first failure.
+post_primary_outage_alert() {  # <home>
+  FM_WEDGE_ALARM_LOG=/dev/null FM_OUTAGE_ALARM_INTERVAL_SECS=0 bash -c '
+    . "$1/bin/fm-outage-lib.sh"
+    fm_outage_alarm "$1/state" "outage" primary
+  ' _ "$1"
+}
+
 # A completed Stop after StopFailure turns (bin/fm-claude-stop-failure.sh) proves
 # the model answers again: the outage record clears and recovery is reported in
 # every mode, including an idle home and away mode, before those gates exit.
+# A recovery alert is owed only when the episode's outage alert was posted.
 test_stop_after_model_outage_reports_recovery() {
   local dir parent sm log out status
   log="$TMP_ROOT/outage-recovery.log"
   : > "$log"
   dir=$(make_primary_dir "$TMP_ROOT/outage-recovery")
   printf 'v1 error=rate_limit since=%s last=%s count=3\n' "$(($(date +%s) - 600))" "$(date +%s)" > "$dir/state/.model-outage"
+  post_primary_outage_alert "$dir"
   out=$(FM_WEDGE_ALARM_LOG="$log" run_autoarm "$dir" 2>/dev/null); status=$?
   expect_code 0 "$status" "an idle home's recovery Stop must not rewake: $out"
   [ ! -e "$dir/state/.model-outage" ] || fail "a completed Stop must clear the outage record"
@@ -662,10 +673,19 @@ test_stop_after_model_outage_reports_recovery() {
 
   : > "$log"
   printf 'v1 error=overloaded since=1 last=1 count=1\n' > "$dir/state/.model-outage"
+  post_primary_outage_alert "$dir"
   : > "$dir/state/.afk"
   FM_WEDGE_ALARM_LOG="$log" run_autoarm "$dir" >/dev/null 2>&1
   [ ! -e "$dir/state/.model-outage" ] || fail "recovery must be reported in away mode too"
   [ "$(wc -l < "$log")" -eq 1 ] || fail "away-mode recovery must alert once: $(cat "$log")"
+  rm -f "$dir/state/.afk"
+
+  # An episode whose outage alert the rate limit suppressed owes no recovery.
+  : > "$log"
+  printf 'v1 error=overloaded since=%s last=%s count=1\n' "$(date +%s)" "$(date +%s)" > "$dir/state/.model-outage"
+  FM_WEDGE_ALARM_LOG="$log" run_autoarm "$dir" >/dev/null 2>&1
+  [ ! -e "$dir/state/.model-outage" ] || fail "a Stop must clear an outage record whose alert was suppressed"
+  [ ! -s "$log" ] || fail "an episode with no posted outage alert must not post a recovery alert: $(cat "$log")"
 
   : > "$log"
   parent="$TMP_ROOT/outage-parent"

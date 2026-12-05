@@ -181,7 +181,7 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 . "$FM_DAEMON_DIR/fm-busy-lib.sh"
 
 # Out-of-band alert channels (wedge_alarm_notify, via bin/fm-alert-lib.sh) and
-# the primary's model-outage record (fm_outage_active).
+# the primary's fresh model-outage record (fm_outage_active).
 # shellcheck source=bin/fm-outage-lib.sh
 . "$FM_DAEMON_DIR/fm-outage-lib.sh"
 
@@ -670,10 +670,11 @@ escalate_flush() {  # <state>
   local state=$1 buf item n msg
   buf="$state/.subsuper-escalations"
   [ -s "$buf" ] || return 0
-  # While the primary's model is failing every turn (state/.model-outage), an
-  # injected digest is accepted by the composer and then lost to the next API
-  # error, so hold the buffer. The outage hook already alerted the captain, and
-  # its recovery turn drains the wake queue before this flushes again.
+  # While a fresh outage record (state/.model-outage) shows the primary's model
+  # failing every turn, an injected digest is accepted by the composer and then
+  # lost to the next API error, so hold the buffer. The outage hook already
+  # alerted the captain, and its recovery turn drains the wake queue before this
+  # flushes again. A finished record no longer holds anything.
   if fm_outage_active "$state"; then
     log "inject held: primary model outage recorded; buffer preserved"
     return 1
@@ -785,7 +786,7 @@ housekeeping() {  # <state>
   # retry the normal delivery path. If that still cannot confirm, raise a loud
   # wedge alarm while preserving the buffer.
   max_defer=${FM_MAX_DEFER_SECS:-$MAX_DEFER_SECS_DEFAULT}
-  # A held buffer during a recorded model outage is not an injection wedge: the
+  # A held buffer during a fresh model outage is not an injection wedge: the
   # outage alarm owns that alert.
   if afk_active "$state" && [ "$max_defer" -gt 0 ] && [ -s "$state/.subsuper-escalations" ] \
      && ! fm_outage_active "$state"; then

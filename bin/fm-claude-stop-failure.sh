@@ -19,7 +19,9 @@
 #   - Scope: the same genuine-primary scope as the Stop hooks, checked before
 #     anything can write, so a crew or scout worktree of this repo stays inert.
 #   - Identity: only the session holding this home's session lock acts.
-#   - Record: state/.model-outage gains one failure with the error class.
+#   - Record: state/.model-outage gains one failure with the error class; a
+#     missing or finished record (bin/fm-outage-lib.sh "Freshness") starts a
+#     new episode.
 #   - Alarm: the first failure of an episode raises the out-of-band alert (main
 #     home) or appends "blocked [key=model-outage]" to the parent channel (a
 #     second mate home); the main-home alarm is rate-limited on top.
@@ -84,12 +86,8 @@ PROBE_LOCK="$STATE/.model-outage-probe.lock"
 fm_lock_try_acquire "$PROBE_LOCK" || exit 0
 trap 'fm_lock_release "$PROBE_LOCK"' EXIT
 
-BASE=${FM_OUTAGE_PROBE_BASE_SECS:-300}
-MAX=${FM_OUTAGE_PROBE_MAX_SECS:-3600}
-case "$BASE" in ''|*[!0-9]*) BASE=300 ;; esac
-case "$MAX" in ''|*[!0-9]*) MAX=3600 ;; esac
-[ "$BASE" -ge 1 ] || BASE=1
-[ "$MAX" -ge "$BASE" ] || MAX=$BASE
+BASE=$(fm_outage_probe_base_secs)
+MAX=$(fm_outage_probe_max_secs)
 WAIT=$BASE
 n=1
 while [ "$n" -lt "$COUNT" ] && [ "$WAIT" -lt "$MAX" ]; do
@@ -105,9 +103,9 @@ while [ "$waited" -lt "$WAIT" ]; do
   sleep "$TICK"
   waited=$((waited + TICK))
   # A Stop already proved recovery and cleared the record.
-  fm_outage_active "$STATE" || exit 0
+  fm_outage_recorded "$STATE" || exit 0
 done
-fm_outage_active "$STATE" || exit 0
+fm_outage_recorded "$STATE" || exit 0
 
 {
   printf 'firstmate model-outage recovery probe - the last turn ended on a model API error (%s), failure %s of this outage.\n' "$CLASS" "$COUNT"

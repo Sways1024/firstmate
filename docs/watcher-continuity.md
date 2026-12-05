@@ -78,15 +78,19 @@ The Stop-owned auto-arm never runs for such a turn, so one failed wake-handling 
   Recovery is reported before the away-mode and supervision-need gates, so it is never silent.
   A sleeper whose outage has already recovered exits without waking the session.
 - **Away mode.**
-  While the record exists, `bin/fm-supervise-daemon.sh` holds its escalation buffer instead of typing into a primary whose model cannot answer, and does not mistake that hold for an injection wedge.
+  While the record is fresh, `bin/fm-supervise-daemon.sh` holds its escalation buffer instead of typing into a primary whose model cannot answer, and does not mistake that hold for an injection wedge.
   The held digest is injected once the record clears.
+- **Finished records.**
+  A probing outage refreshes the record at least once per `FM_OUTAGE_PROBE_MAX_SECS`, so a record whose last failure is older than twice that cap, 2 hours by default, outlived its outage, for example because the home moved to another harness or its session died.
+  Such a record no longer holds the daemon's buffer or suppresses its wedge alarm, and the next failure starts a new episode with a fresh alert, parent blocker, and short first probe.
 - **Workers.**
   A Claude worker's `StopFailure` hook, written by `bin/fm-spawn.sh` and implemented by `bin/fm-claude-turnend-event.sh`, records the error class in the worker's busy state, touches its turn-end notification, and appends one keyed `blocked [key=model-error]` status line naming the class.
   The watcher surfaces that line at once, and `bin/fm-crew-state.sh` reports the worker as blocked on a model error rather than working.
-  A stopped worker never retries on its own, so firstmate steers it with `fm-send --resolve-key model-error` once the model answers again; the worker's next completed turn also closes the decision itself.
+  A stopped worker never retries on its own, so firstmate steers it with `fm-send --resolve-key model-error` once the model answers again; the worker's next turn also closes the decision itself when it starts, before the worker writes any status, and a turn that fails again reopens it.
 - **Alerts.**
   Only the main home raises an out-of-band alert, through the channels `config/wedge-alarm` chooses ([`wedge-alarm.md`](wedge-alarm.md)).
-  The watcher raises it for a worker's model-error line and for a second mate's outage line, and the outage alert is rate-limited to once per `FM_OUTAGE_ALARM_INTERVAL_SECS`, 30 minutes by default; a recovery alert always fires.
+  The watcher raises it for a worker's model-error line and for a second mate's outage line, and the outage alert is rate-limited to once per `FM_OUTAGE_ALARM_INTERVAL_SECS`, 30 minutes by default, a limit that a recovery does not reset.
+  A recovery alert fires only for an outage episode whose own outage alert was posted, so a flapping model cannot post an unbounded stream of alert pairs.
 - **Second mates.**
   A second mate home never alerts locally, so a Linux host never tries to notify the captain's Mac.
   Its own outage appends `blocked [key=model-outage]` to the routed parent channel and its recovery appends the matching `resolved` line; a model error from one of its workers is forwarded as `blocked [key=model-outage-<task>]`.
@@ -104,7 +108,7 @@ The same suite covers ordinary same-process session replacement for `/new`, `/re
 Two cases in it pin the no-write guarantee above, proving a linked task worktree and a plain non-home checkout each keep no state directory at all after the hook runs.
 `FM_CLAUDE_LIVE_E2E=1 tests/fm-claude-stop-autoarm-live-e2e.test.sh` starts with the reproduced stale-lock state, runs session start first, completes two tokenless cycles, and checks the competing-live-owner negative control.
 `tests/fm-turnend-guard.test.sh` covers the cooperative `--claude` guard, including monotonic failed-epoch progression, the integrated bounded fail-open, post-alarm continuation suppression, and positive recovery reset.
-`tests/fm-claude-stop-failure.test.sh` covers the model-outage hook's scope and identity gates, the outage record, the once-per-episode alert, the doubling single-flight probe, the idle-home case, second mate parent reports, and the watcher's outage scan.
+`tests/fm-claude-stop-failure.test.sh` covers the model-outage hook's scope and identity gates, the outage record, the once-per-episode alert, the fresh episode after a finished record, the doubling single-flight probe, the idle-home case, the alert rate limit across recoveries, second mate parent reports, and the watcher's outage scan.
 The model-outage behavior of the other owners is covered in `tests/fm-claude-stop-autoarm.test.sh` (recovery), `tests/fm-daemon.test.sh` (the held buffer), `tests/fm-busy-adapter-wiring.test.sh` (the worker hook), `tests/fm-crew-state.test.sh` (the blocked worker state), and `tests/fm-watch-triage.test.sh` (the immediate wake and alert).
 
 ## Active limits and verification
