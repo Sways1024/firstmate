@@ -404,6 +404,30 @@ test_turn_ended_not_working_surfaced() {
   pass "a bare turn-end whose crew is not provably working is surfaced (the swallowed-finish fix)"
 }
 
+# A Claude worker whose turn ended on an API error writes a keyed model-error
+# blocker (bin/fm-claude-turnend-event.sh). The watcher must surface it at once,
+# even while an older run reads as working, and raise the out-of-band alert in
+# the main home (bin/fm-outage-lib.sh) - once, however often it re-scans.
+test_worker_model_error_surfaces_and_alerts() {
+  local dir state fakebin out pid alerts status_file
+  dir=$(make_case worker-model-error); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; alerts="$dir/alerts.log"; : > "$alerts"
+  status_file="$state/task.status"
+  printf 'working: compiling\nblocked [key=model-error]: model API error (rate_limit) ended the turn; steer the worker to continue once the model answers again\n' > "$status_file"
+  : > "$state/task.turn-ended"
+  export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
+  export FM_WEDGE_ALARM_CHANNEL=osascript FM_WEDGE_ALARM_LOG="$alerts"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "watcher did not surface a worker's model-error blocker"
+  unset FM_WEDGE_ALARM_CHANNEL FM_WEDGE_ALARM_LOG
+  grep -F "signal:" "$out" | grep -F "$status_file" >/dev/null || fail "the surfaced wake does not name the status log: $(cat "$out")"
+  [ "$(wc -l < "$alerts")" -eq 1 ] || fail "the main home must alert once for a worker model error: $(cat "$alerts")"
+  grep -q $'^osascript\tworker task: model API error (rate_limit)' "$alerts" \
+    || fail "the alert must name the worker and the error class: $(cat "$alerts")"
+  pass "a worker's model-error blocker surfaces at once and raises one out-of-band alert"
+}
+
 test_working_note_not_working_surfaced() {
   local dir state fakebin out drain_out status_file pid
   dir=$(make_case working-note-stopped); state="$dir/state"; fakebin="$dir/fakebin"
@@ -2758,6 +2782,7 @@ test_signal_crew_provably_working_classifier
 test_provably_working_signal_absorbed
 test_turn_ended_provably_working_absorbed
 test_turn_ended_not_working_surfaced
+test_worker_model_error_surfaces_and_alerts
 test_working_note_not_working_surfaced
 test_actionable_signal_surfaced
 test_terminal_stale_surfaced

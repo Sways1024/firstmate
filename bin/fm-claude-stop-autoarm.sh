@@ -33,6 +33,10 @@
 #     rewake banner to stderr and exits 2, which wakes Claude even while idle
 #     ("Stop hook feedback"). A close that reports no actionable reason is
 #     benign when a live identity-matched watcher still has a fresh beacon.
+#   - Model outage: a completed Stop after StopFailure turns clears the outage
+#     record and reports recovery (bin/fm-outage-lib.sh fm_outage_recover)
+#     before the AFK and need gates; bin/fm-claude-stop-failure.sh owns the
+#     failed-turn side.
 #   - Failure handling: a typed failure is rechecked against the same live,
 #     fresh watcher predicate and retried a bounded number of times in this
 #     hook. Only an exhausted failure with no verified watcher emits one
@@ -114,6 +118,14 @@ if ! fm_session_lock_owned_by_self "$STATE"; then
   fm_harness_pid_alive "$LOCK_PID" && exit 0
   RECOVER_SESSION_LOCK=1
 fi
+
+# --- model-outage recovery ----------------------------------------------------
+# A completed turn proves the model answers again after StopFailure turns
+# (bin/fm-claude-stop-failure.sh). Clear the outage record and report recovery
+# before the AFK and need gates, so recovery is reported in every mode.
+# shellcheck source=bin/fm-outage-lib.sh
+. "$SCRIPT_DIR/fm-outage-lib.sh"
+fm_outage_recover "$FM_HOME" "$STATE" || true
 
 # --- AFK: the away daemon owns the watcher and triage; never rewake ----------
 [ -e "$STATE/.afk" ] && exit 0

@@ -61,6 +61,39 @@ The file is size-capped through `FM_WATCH_CYCLE_LOG_MAX_BYTES` and `FM_WATCH_CYC
 The default 300-second grace is unchanged.
 Only the watcher process touches `state/.last-watcher-beat`; no helper process can make a wedged watcher appear healthy.
 
+## Model outages
+
+Claude fires `StopFailure` instead of `Stop` when an API error ends a turn, such as a usage or rate limit, an overload, a billing or authentication error, or an unknown model.
+The Stop-owned auto-arm never runs for such a turn, so one failed wake-handling turn used to end Claude supervision for good, with no alert, even after the limit reset.
+`bin/fm-outage-lib.sh` owns the outage record, the alert, and the report to a parent; each script below owns its own mechanics in its header.
+
+- **Primary.**
+  The tracked `.claude/settings.json` registers `bin/fm-claude-stop-failure.sh` as a `StopFailure` hook with `asyncRewake: true`, under the same primary scope, session-lock identity, and Grok marker guard as the Stop hooks.
+  It records the error class in `state/.model-outage` and raises the outage alert on the first failure of an episode.
+  While supervision is needed or away mode is on, one single-flight sleeper waits a backoff that doubles with each failure of the episode, from 5 minutes up to 1 hour by default, then exits 2 to wake the session for one recovery turn.
+  `StopFailure` is fire-and-forget, so a still-failing model simply ends that turn with another `StopFailure`, which schedules the next, longer wait; a holding limit costs at most one request per wait.
+  The recovery turn is told to drain the durable wake queue and review the whole fleet, because wakes that arrived during the outage were never handled.
+- **Recovery.**
+  The next ordinary `Stop` proves the model answers again: `bin/fm-claude-stop-autoarm.sh` clears the record, raises the recovery alert, and then arms the watcher as usual.
+  Recovery is reported before the away-mode and supervision-need gates, so it is never silent.
+  A sleeper whose outage has already recovered exits without waking the session.
+- **Away mode.**
+  While the record exists, `bin/fm-supervise-daemon.sh` holds its escalation buffer instead of typing into a primary whose model cannot answer, and does not mistake that hold for an injection wedge.
+  The held digest is injected once the record clears.
+- **Workers.**
+  A Claude worker's `StopFailure` hook, written by `bin/fm-spawn.sh` and implemented by `bin/fm-claude-turnend-event.sh`, records the error class in the worker's busy state, touches its turn-end notification, and appends one keyed `blocked [key=model-error]` status line naming the class.
+  The watcher surfaces that line at once, and `bin/fm-crew-state.sh` reports the worker as blocked on a model error rather than working.
+  A stopped worker never retries on its own, so firstmate steers it with `fm-send --resolve-key model-error` once the model answers again; the worker's next completed turn also closes the decision itself.
+- **Alerts.**
+  Only the main home raises an out-of-band alert, through the channels `config/wedge-alarm` chooses ([`wedge-alarm.md`](wedge-alarm.md)).
+  The watcher raises it for a worker's model-error line and for a second mate's outage line, and the outage alert is rate-limited to once per `FM_OUTAGE_ALARM_INTERVAL_SECS`, 30 minutes by default; a recovery alert always fires.
+- **Second mates.**
+  A second mate home never alerts locally, so a Linux host never tries to notify the captain's Mac.
+  Its own outage appends `blocked [key=model-outage]` to the routed parent channel and its recovery appends the matching `resolved` line; a model error from one of its workers is forwarded as `blocked [key=model-outage-<task>]`.
+  The parent's watcher wakes on those lines through the existing second mate status route and raises the alert there.
+
+Only Claude primaries and Claude workers report model outages this way; the other harnesses expose no equivalent failed-turn event to Firstmate today.
+
 ## Regression coverage
 
 `tests/fm-pi-watch-extension.test.sh` checks Pi's first-cycle-or-explicit-repair tool metadata and ownership-based redundant-call no-ops, then simulates actionable and empty child closes against the actual Pi and OpenCode close handlers, blocks prompt delivery to prove the successor launches first, verifies single-flight behavior, changes the session lock before close to prove ownership is rechecked, and hangs each successor arm to prove bounded fallback delivery includes the typed restoration failure.
@@ -71,6 +104,8 @@ The same suite covers ordinary same-process session replacement for `/new`, `/re
 Two cases in it pin the no-write guarantee above, proving a linked task worktree and a plain non-home checkout each keep no state directory at all after the hook runs.
 `FM_CLAUDE_LIVE_E2E=1 tests/fm-claude-stop-autoarm-live-e2e.test.sh` starts with the reproduced stale-lock state, runs session start first, completes two tokenless cycles, and checks the competing-live-owner negative control.
 `tests/fm-turnend-guard.test.sh` covers the cooperative `--claude` guard, including monotonic failed-epoch progression, the integrated bounded fail-open, post-alarm continuation suppression, and positive recovery reset.
+`tests/fm-claude-stop-failure.test.sh` covers the model-outage hook's scope and identity gates, the outage record, the once-per-episode alert, the doubling single-flight probe, the idle-home case, second mate parent reports, and the watcher's outage scan.
+The model-outage behavior of the other owners is covered in `tests/fm-claude-stop-autoarm.test.sh` (recovery), `tests/fm-daemon.test.sh` (the held buffer), `tests/fm-busy-adapter-wiring.test.sh` (the worker hook), `tests/fm-crew-state.test.sh` (the blocked worker state), and `tests/fm-watch-triage.test.sh` (the immediate wake and alert).
 
 ## Active limits and verification
 
@@ -80,3 +115,4 @@ OpenCode support targets persistent TUI sessions rather than headless `opencode 
 Claude depends on the Stop `asyncRewake` rewake, Grok retains native background-completion notifications, and Codex retains bounded foreground checkpoints.
 
 [`verification/supervision.md`](verification/supervision.md#watcher-continuity) records the current five-harness live evidence, the 2026-07-24 Stop-owned Claude auto-arm results, and exact opt-in commands.
+[`verification/supervision.md`](verification/supervision.md#model-outages) records the Claude Code 2.1.337 `StopFailure` rewake evidence.

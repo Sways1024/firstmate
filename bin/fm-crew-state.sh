@@ -20,6 +20,8 @@
 #
 # Logic, in order:
 #   1. Resolve worktree + backend target + kind from state/<id>.meta.
+#      A worker whose last turn Claude ended on an API error (StopFailure)
+#      reports blocked at once, ahead of every step below.
 #   2. Matching no-mistakes run for this crew's branch AND current code identity,
 #      active or terminal (from `axi status`, or the coarse `no-mistakes runs`
 #      fallback)? Branch name alone is not enough: a historical run on a reused
@@ -407,6 +409,20 @@ nm_runs_status_for_branch() {  # <branch>
   done <<< "$out"
   return 0
 }
+
+# --- model error: the worker's last turn ended on an API error --------------
+# A turn Claude closed through StopFailure (a usage or rate limit, billing,
+# overload, ...) leaves an idle lifecycle record whose event names the error
+# class (fm_busy_stop_failure, bin/fm-busy-lib.sh). The worker cannot act until
+# it is steered after the model answers again, so this outranks a run-step and
+# an older status line, either of which would still read as working or paused.
+# Any later turn replaces the record, so a recovered worker reads normally.
+if [ "$KIND" != secondmate ] && STOP_FAILURE=$(fm_busy_stop_failure "$STATE" "$ID"); then
+  sf_class=${STOP_FAILURE%% *}
+  sf_age=$(( $(date +%s) - ${STOP_FAILURE##* } ))
+  [ "$sf_age" -ge 0 ] || sf_age=0
+  emit blocked pane "stopped on a model error ($sf_class, ${sf_age}s ago); steer it once the model answers again"
+fi
 
 # CREW_BRANCH is empty at detached HEAD (a just-spawned crew, or a scout's
 # scratch worktree); with no branch there is no run to attribute to this crew.

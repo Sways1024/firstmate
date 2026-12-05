@@ -1256,6 +1256,34 @@ test_max_defer_afk_inactive_does_not_flush_or_alarm() {
   pass "max-defer does not flush or alarm while afk is inactive"
 }
 
+# A primary whose model fails every turn (state/.model-outage, written by
+# bin/fm-claude-stop-failure.sh) accepts an injected digest and then loses it to
+# the next API error, so the daemon must hold the buffer instead of typing, and
+# must not mistake that hold for an injection wedge.
+test_model_outage_holds_buffer_without_wedge_alarm() {
+  local dir state fakebin sent
+  dir=$(make_bordered_case model-outage-hold)
+  state="$dir/state"; fakebin="$dir/fakebin"
+  sent="$dir/sent.log"; : > "$sent"
+  escalate_add "$state" "blocked: worker stuck"
+  echo $(( $(date +%s) - 600 )) > "$state/.subsuper-escalations.since"
+  printf 'v1 error=rate_limit since=1 last=1 count=1\n' > "$state/.model-outage"
+  afk_enter "$state"
+  PATH="$fakebin:$PATH" FM_FAKE_COMPOSER="$dir/composer" FM_FAKE_SENT="$sent" \
+    FM_ESCALATE_BATCH_SECS=0 FM_MAX_DEFER_SECS=60 FM_INJECT_CONFIRM_SLEEP=0.05 \
+    housekeeping "$state"
+  [ ! -s "$sent" ] || fail "injected into a primary with a recorded model outage"
+  [ -s "$state/.subsuper-escalations" ] || fail "buffer dropped during a model outage"
+  [ ! -e "$state/.subsuper-inject-wedged" ] || fail "a model-outage hold raised the injection wedge alarm"
+
+  rm -f "$state/.model-outage"
+  PATH="$fakebin:$PATH" FM_FAKE_COMPOSER="$dir/composer" FM_FAKE_SENT="$sent" \
+    FM_ESCALATE_BATCH_SECS=0 FM_MAX_DEFER_SECS=60 FM_INJECT_CONFIRM_SLEEP=0.05 \
+    housekeeping "$state"
+  [ ! -s "$state/.subsuper-escalations" ] || fail "buffer not flushed once the outage cleared"
+  pass "a recorded model outage holds escalations without a wedge alarm, then flushes on recovery"
+}
+
 # --- backend-independent active wedge alert ---------------------------------
 # These cover the 2026-07-10 overnight-incident fix: the max-defer wedge alarm's
 # ACTIVE alert channel must reach the captain even when the wedged pane and its
@@ -1918,6 +1946,7 @@ test_max_defer_pending_composer_alarms_without_typing
 test_normal_flush_clears_stale_wedge_marker
 test_below_max_defer_does_nothing
 test_max_defer_afk_inactive_does_not_flush_or_alarm
+test_model_outage_holds_buffer_without_wedge_alarm
 test_wedge_alarm_library_mode_defaults_to_discard
 test_wake_helpers_replace_inherited_notifier_override
 test_wedge_alarm_discard_seam_fires_nothing
