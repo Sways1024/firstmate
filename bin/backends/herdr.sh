@@ -3392,16 +3392,37 @@ EOF
 # ends (see the busy-queued Enter note at the end of the function); it is
 # delivered but not yet submitted, so callers that need exact empty keep
 # treating it as unconfirmed.
+#
+# Pi (reported on Pi 1.8.0 over Herdr, not re-verified here) adds two cases.
+# A working Pi queues typed text plus Enter as a steering message, but its
+# composer is never classified while it works, so composer_state reads
+# unknown. That reports queued only when the native identity read exactly
+# pi:working both before the Enter (a blocked Pi's dialog may have taken the
+# Enter instead) and after it, and that attempt's Enter key send succeeded,
+# because without a composer read the send result is the only proof of the
+# Enter half. And Pi's exit command, `/quit`, succeeds by removing the agent
+# from the pane, which every submit signal reads as unknown or idle; when the
+# pane held Pi before the send, the Herdr agent-exit proof
+# (fm_backend_herdr_agent_exited) after Enter reports empty. An exit command
+# is never queued: without that proof it keeps the failure verdicts, and it
+# stops retrying Enter once the pane no longer holds a registered agent, so a
+# shell Pi left behind never receives a stray Enter. Other harnesses' exit
+# commands keep the generic verdicts until observed.
 fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep> <settle>
-  local target=$1 text=$2 retries=$3 sleep_s=$4 settle=$5 i=0 verdict baseline confirm_sleep
+  local target=$1 text=$2 retries=$3 sleep_s=$4 settle=$5 i=0 verdict baseline baseline_identity confirm_sleep
+  local exit_cmd=0 entered
   fm_backend_herdr_parse_target "$target" || { printf 'unknown'; return 0; }
+  if [ "$text" = /quit ] \
+    && [ "$(fm_backend_herdr_agent_identity_raw "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" 2>/dev/null | cut -f1)" = pi ]; then
+    exit_cmd=1
+  fi
   fm_backend_herdr_send_literal "$target" "$text" || { printf 'send-failed'; return 0; }
   sleep "$settle"
-  baseline=$(fm_backend_herdr_classify_submit_agent_status \
-    "$(fm_backend_herdr_agent_status_raw "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE")")
+  baseline_identity=$(fm_backend_herdr_agent_identity_raw "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" 2>/dev/null)
+  baseline=$(fm_backend_herdr_classify_submit_agent_status "${baseline_identity#*$'\t'}")
   confirm_sleep=$(fm_backend_herdr_submit_confirm_budget "$sleep_s")
   while :; do
-    fm_backend_herdr_send_key "$target" Enter || true
+    if fm_backend_herdr_send_key "$target" Enter; then entered=1; else entered=0; fi
     if [ "$baseline" = idle ]; then
       verdict=$(fm_backend_herdr_wait_for_working "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" \
         "$confirm_sleep" "$FM_BACKEND_HERDR_SUBMIT_POLLS")
@@ -3412,8 +3433,25 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
     case "$verdict" in
       busy) printf 'empty'; return 0 ;;
       empty) printf 'empty'; return 0 ;;
-      unknown) printf 'unknown'; return 0 ;;
     esac
+    if [ "$exit_cmd" -eq 1 ]; then
+      if fm_backend_herdr_wait_for_exit "$target" "$confirm_sleep" "$FM_BACKEND_HERDR_SUBMIT_POLLS"; then
+        printf 'empty'
+        return 0
+      fi
+      if [ "$verdict" = unknown ] || [ "$(fm_backend_herdr_agent_state "$target")" != alive ]; then
+        printf 'unknown'
+        return 0
+      fi
+    elif [ "$verdict" = unknown ]; then
+      if [ "$entered" -eq 1 ] && [ "$baseline_identity" = $'pi\tworking' ] \
+        && [ "$(fm_backend_herdr_agent_identity_raw "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" 2>/dev/null)" = $'pi\tworking' ]; then
+        printf 'queued'
+      else
+        printf 'unknown'
+      fi
+      return 0
+    fi
     i=$((i + 1))
     [ "$i" -lt "$retries" ] || break
   done
@@ -3425,12 +3463,27 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
   # now converts it: blocked (a dialog the Enter may have answered), idle, and
   # unreadable all keep the genuine-failure `pending`. fm-send adds the task's
   # semantic busy source on top for a native state that reads idle mid-turn.
-  if [ "$verdict" = pending ] \
+  if [ "$exit_cmd" -eq 0 ] && [ "$verdict" = pending ] \
     && [ "$(fm_backend_herdr_agent_status_raw "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE")" = working ]; then
     printf 'queued'
   else
     printf 'pending'
   fi
+}
+
+# fm_backend_herdr_wait_for_exit: 0 once the Herdr agent-exit proof holds for
+# <target>, sampled <polls> times across <budget-seconds>; 1 otherwise. Sends
+# nothing, so a pane whose agent already left never receives a stray Enter.
+fm_backend_herdr_wait_for_exit() {  # <target> <budget-seconds> <polls>
+  local target=$1 budget=$2 polls=${3:-1} i interval
+  case "$polls" in ''|*[!0-9]*|0) polls=1 ;; esac
+  interval=$(awk -v b="$budget" -v p="$polls" 'BEGIN { d = p - 1; if (d < 1) d = 1; v = b / d; if (v < 0) v = 0; printf "%.4f", v }' 2>/dev/null)
+  case "$interval" in ''|*[!0-9.]*) interval=0 ;; esac
+  for ((i = 0; i < polls; i++)); do
+    [ "$i" -eq 0 ] || sleep "$interval"
+    fm_backend_herdr_agent_exited "$target" && return 0
+  done
+  return 1
 }
 
 # fm_backend_herdr_kill: remove the task's pane, best-effort (mirrors

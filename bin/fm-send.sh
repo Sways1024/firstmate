@@ -18,15 +18,16 @@
 # Submission dispatches through the target's recorded backend; the tmux adapter
 # shares its composer/submit core with the away-mode daemon via bin/fm-tmux-lib.sh.
 # Queued delivery (Herdr): an agent that is mid-turn accepts Enter as "send
-# when this turn ends" but keeps the text in its composer, so the Herdr adapter
-# reports `queued` when the text is still there and the agent is natively
-# `working`; for a recorded task target fm-send also accepts the task's semantic
-# busy source (fm_send_herdr_semantic_queued). A queued send is a confirmed
-# delivery - exit 0, pending-reply delivery and --resolve-key closes proceed -
-# and fm-send prints one stderr line starting `queued: ` so a caller can tell it
-# from an immediate submit. A remote send reports queued when the host's own
-# fm-send printed that line. A blocked, idle, or unknown target with text left
-# in the composer is still a failure.
+# when this turn ends" without submitting yet, so the Herdr adapter reports
+# `queued` for a natively `working` agent (docs/herdr-backend.md "Current
+# transport behavior" owns the exact conditions, including Pi's unreadable
+# working composer); for a recorded task target fm-send also accepts the
+# task's semantic busy source (fm_send_herdr_semantic_queued). A queued send is
+# a confirmed delivery - exit 0, pending-reply delivery and --resolve-key closes
+# proceed - and fm-send prints one stderr line starting `queued: ` so a caller
+# can tell it from an immediate submit. A remote send reports queued when the
+# host's own fm-send printed that line. A blocked, idle, or unknown target with
+# text left in the composer is still a failure.
 # Tune with FM_SEND_RETRIES (default 3) / FM_SEND_SLEEP (0.4).
 # Slash commands, and codex `$...` skill invocations resolved through harness
 # meta, get a longer pre-Enter settle so completion popups do not swallow Enter.

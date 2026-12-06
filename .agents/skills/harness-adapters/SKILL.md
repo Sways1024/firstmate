@@ -282,8 +282,9 @@ The follow-up was verified in the interactive TUI; `opencode run` can exit befor
 | Fact | Value |
 |---|---|
 | Busy state | The Firstmate-owned extension's `agent_start` (busy) and `agent_settled` confirmed by `ctx.isIdle()` (idle), which covers retries, compaction, tool loops, and queued continuations. |
-| Exit command | `/quit` |
+| Exit command | `/quit`; on Herdr, `fm-send` confirms it by the agent leaving the pane (`docs/herdr-backend.md` "Current transport behavior") |
 | Interrupt | single Escape |
+| Busy steer | A working Pi queues typed text plus Enter as a steering message; on Herdr `fm-send` reports it `queued` (exit 0) under the conditions `docs/herdr-backend.md` "Current transport behavior" owns. Reported on Pi 1.8.0 on the ra-dev server; these facts were otherwise verified on 0.82.0. |
 
 Pi has no permission system, so crewmates are always autonomous.
 `pi-signed` is the signed wrapper identity verified on version 0.82.0 and exposes the same CLI and TUI behavior as Pi.
