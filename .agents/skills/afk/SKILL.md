@@ -113,6 +113,7 @@ an ERROR in the daemon log, a durable
 catch-up if present), a tmux status-line flash when applicable, and a configurable backend-independent active alert.
 `docs/wedge-alarm.md` owns the alert channel setup, and `docs/verification/supervision.md` "Wedge-alarm channels" owns active evidence.
 So a guard false-positive becomes a visible stall, never an unbounded silent no-op.
+The one exception is a fresh primary model-outage record: the daemon then holds the buffer without a flush attempt or wedge alarm, because the model-outage alarm already owns that alert (`docs/watcher-continuity.md` "Model outages").
 
 ## Submit model
 

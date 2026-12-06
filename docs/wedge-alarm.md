@@ -33,7 +33,7 @@ See [`examples/wedge-alarm`](examples/wedge-alarm) for a copyable config.
 
 ## Test safety
 
-Every notifier routes through `FM_WEDGE_ALARM_EXEC` in `wedge_alarm_emit`, which receives the channel, summary, and title as arguments.
+Every notifier routes through the `FM_WEDGE_ALARM_EXEC` seam in `wedge_alarm_emit`, and a seam command receives the channel, summary, and title as arguments.
 When the daemon is sourced as a library, that seam defaults to `discard`, so a test cannot accidentally post a real notification.
 `tests/wake-helpers.sh` replaces it with a recorder when a suite needs to assert channel selection and summary propagation.
 Suites that drive the model-outage alarm install their own recorder the same way.
