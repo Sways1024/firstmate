@@ -6,7 +6,7 @@ The active alert is pane-independent because a tmux status-line flash has no cro
 The durable marker and tmux flash remain as additional signals.
 
 The channel code lives in `bin/fm-alert-lib.sh` and has a second caller: the model-outage alarm owned by `bin/fm-outage-lib.sh`, described in [`watcher-continuity.md`](watcher-continuity.md#model-outages).
-Both alarms use the same channel choice below and differ only in their summary, title, and rate limit.
+Both alarms use the same channel choice below and differ only in their summary, title, and timing; the model-outage alarm's timing is owned there.
 
 ## Channels
 
@@ -40,5 +40,5 @@ Suites that drive the model-outage alarm install their own recorder the same way
 Production leaves the seam unset and uses the configured real channels.
 
 `tests/fm-daemon.test.sh` covers directive parsing, rate limiting, timeout and process-group cleanup, argv-safe dispatch, channel fallback, and safe `command:` summary delivery.
-`tests/fm-claude-stop-failure.test.sh` covers the model-outage alarm's rate limit, which a recovery does not reset, an outage alert the limit suppressed and a later failure or watcher scan posts, the recovery notice owed only for a posted outage alert, and second mate silence.
+`tests/fm-claude-stop-failure.test.sh` covers the model-outage summary alarm's transitions, its minimum gap with a pending change, and second mate silence.
 [`verification/supervision.md`](verification/supervision.md#wedge-alarm-channels) records the bounded manual macOS and Herdr channel proof.

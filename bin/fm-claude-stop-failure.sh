@@ -22,10 +22,9 @@
 #   - Record: state/.model-outage gains one failure with the error class; a
 #     missing or finished record (bin/fm-outage-lib.sh "Freshness") starts a
 #     new episode.
-#   - Alarm: the first failure of an episode raises the out-of-band alert (main
-#     home) or appends "blocked [key=model-outage]" to the parent channel (a
-#     second mate home). The main-home alarm is rate-limited, and an alert the
-#     limit suppressed stays owed, so a later failure of the episode posts it.
+#   - Alarm: the main home evaluates its summary alarm, and a second mate home
+#     appends "blocked [key=model-outage]" to the parent channel on the first
+#     failure of an episode (bin/fm-outage-lib.sh "Summary alarm").
 #   - Probe: while supervision is needed or away mode is on, one single-flight
 #     sleeper waits a bounded backoff that doubles with each failure of the
 #     episode (FM_OUTAGE_PROBE_BASE_SECS, default 300, up to
@@ -35,8 +34,8 @@
 #     costs at most one request per wait and never a retry storm.
 #     A Stop that lands meanwhile (the captain typed and the model answered)
 #     clears the record, and the sleeper then exits without waking anything.
-#   - Recovery: the next ordinary Stop clears the record, raises the recovery
-#     alert or parent resolution, and arms the watcher as usual
+#   - Recovery: the next ordinary Stop clears the record, evaluates the alarm
+#     or appends the parent resolution, and arms the watcher as usual
 #     (fm_outage_recover, called from bin/fm-claude-stop-autoarm.sh).
 #
 # It never prints to stdout; exit 0 is silent and exit 2 carries the probe

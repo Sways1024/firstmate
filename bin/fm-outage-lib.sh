@@ -22,18 +22,24 @@
 # daemon's hold) reads it as inactive, and the next failure starts a new
 # episode at count=1 with a fresh alert, parent blocker, and short first probe.
 #
-# Alarm ledger: state/.model-outage-alarm holds the epoch of the last outage
-# alert, so outage alerts fire at most once per FM_OUTAGE_ALARM_INTERVAL_SECS
-# (default 1800), and a recovery never resets that limit. An episode whose
-# outage alert was actually posted leaves state/.model-outage-alarm.<episode>
-# behind, and its recovery alert fires only by consuming that marker, so a
-# flapping model cannot post an unbounded stream of alert pairs. Episodes:
-# "primary" for this home's own Claude session, "status-<task>" for a child
-# second mate's own outage reported on <task>.status. An episode's alert stays
-# owed until it posts: every failure of a primary episode, and every watcher
-# scan while a child's model-outage decision stays open, retries it while its
-# marker is absent, so a first attempt the ledger suppressed still alerts once
-# the window allows.
+# Summary alarm: one level for the whole main home, open while any outage
+# source is open (fm_outage_open_sources): this home's fresh primary record, a
+# worker whose last model-error blocked/resolved line is blocked, or a child
+# second mate whose last blocked/resolved line for model-outage or one of its
+# model-outage-<task> keys is blocked. Only a blocked line opens a source and
+# only a resolved line closes it, so a captain-held line leaves it open.
+# fm_outage_alarm_evaluate posts one notification when the level turns open and
+# one when it turns clear, never two within FM_OUTAGE_ALARM_INTERVAL_SECS
+# (default 1800). Its state, state/.model-outage-alarm, holds only the last
+# posted level and time:
+#
+#   v1 level=<open|clear> at=<epoch>
+#
+# Each evaluation compares the current level with the posted one, so a change
+# during the gap posts at the first evaluation after it, and a change that
+# flips back within the gap posts nothing. The watcher evaluates on its check
+# cadence, which is the guarantee; the StopFailure and Stop hooks and the
+# watcher's outage-line scan also evaluate for promptness.
 #
 # Worker status lines: a Claude worker's StopFailure appends
 # "blocked [key=model-error]: ..." to its own status log, and its next turn
@@ -41,17 +47,17 @@
 # that decision is still open (bin/fm-claude-turnend-event.sh).
 #
 # Where the alert goes depends on the home, never on the platform:
-#   - The main home raises the out-of-band alert through
-#     bin/fm-alert-lib.sh, whose channels config/wedge-alarm chooses.
+#   - The main home raises the summary alarm through bin/fm-alert-lib.sh,
+#     whose channels config/wedge-alarm chooses.
 #   - A second mate home never alerts locally. It appends a keyed line to its
-#     parent's routed status channel instead, so the parent home raises the
-#     alert: a local route appends to <parent_home>/state/<id>.status, and a
+#     parent's routed status channel instead, so the parent home counts it in
+#     its alarm: a local route appends to <parent_home>/state/<id>.status, and a
 #     remote route appends to this home's state/parent-replies.status, which the
 #     parent mirrors (docs/remote-secondmates.md). A Linux host therefore never
 #     tries to notify the captain's Mac itself.
 #
-# Parent keys: "model-outage" for the second mate's own Claude session, and
-# "model-outage-<task>" for one of its workers.
+# Parent keys: "model-outage" for the second mate's own Claude session, once
+# per episode, and "model-outage-<task>" for one of its workers.
 #
 # Sourcing: set -u safe; defines functions only. Requires bin/fm-alert-lib.sh
 # (sourced below) and the caller's FM_HOME.
@@ -70,10 +76,6 @@ FM_OUTAGE_RECOVERY_TITLE='firstmate: model answering again'
 
 fm_outage_marker_path() {  # <state-dir>
   printf '%s/.model-outage' "$1"
-}
-
-fm_outage_alerted_path() {  # <state-dir> <episode>
-  printf '%s/.model-outage-alarm.%s' "$1" "$2"
 }
 
 # The recovery probe's backoff bounds in seconds
@@ -151,8 +153,6 @@ fm_outage_record() {  # <state-dir> <error-class>
   if fm_outage_active "$state"; then
     since=$(fm_outage_field "$state" since 2>/dev/null || true)
     count=$(fm_outage_field "$state" count 2>/dev/null || true)
-  else
-    rm -f "$(fm_outage_alerted_path "$state" primary)" 2>/dev/null || true
   fi
   case "$since" in ''|*[!0-9]*) since=$now ;; esac
   case "$count" in ''|*[!0-9]*) count=0 ;; esac
@@ -196,83 +196,106 @@ fm_outage_parent_status() {  # <home>
   esac
 }
 
-# Rate-limited outage alert from the main home. A posted alert for <episode>
-# leaves that episode's marker, which its recovery alert consumes. Returns 0
-# whether or not a channel fired; the durable record stays the source of truth.
-fm_outage_alarm() {  # <state-dir> <summary> [<episode>]
-  local state=$1 summary=$2 episode=${3:-} ledger interval last now
-  ledger="$state/.model-outage-alarm"
+# Append <line> to a second mate home's routed parent channel; a no-op when the
+# parent binding is unreadable.
+fm_outage_parent_append() {  # <home> <line>
+  local parent
+  parent=$(fm_outage_parent_status "$1") || return 0
+  printf '%s\n' "$2" >> "$parent" 2>/dev/null || true
+}
+
+# The labels of every open outage source in a main home, one per line.
+# Reads each status file once with awk and never folds whole decision logs.
+# shellcheck disable=SC2016 # An awk program: its $fields are awk's, not the shell's.
+FM_OUTAGE_SOURCES_AWK='
+FNR == 1 { task = FILENAME; sub(/^.*\//, "", task); sub(/\.status$/, "", task) }
+$2 ~ /^\[key=model-[A-Za-z0-9._-]+\]:$/ {
+  key = substr($2, 6, length($2) - 7)
+  if (key == "model-error") label = "worker " task
+  else if (key == "model-outage") label = "second mate " task
+  else if (key ~ /^model-outage-./) label = "worker " substr(key, 14) " of second mate " task
+  else next
+  if ($1 == "blocked") {
+    cls = ""
+    if (match($0, /model API error \([A-Za-z0-9._-]+\)/)) cls = " " substr($0, RSTART + 16, RLENGTH - 16)
+    opened[label] = label cls
+  } else if ($1 == "resolved") {
+    delete opened[label]
+  }
+}
+END { for (l in opened) print opened[l] }
+'
+
+fm_outage_open_sources() {  # <state-dir>
+  local state=$1 f
+  local -a status_logs=()
+  if fm_outage_active "$state"; then
+    printf 'firstmate (%s)\n' "$(fm_outage_field "$state" error 2>/dev/null || printf unknown)"
+  fi
+  for f in "$state"/*.status; do
+    [ -f "$f" ] && [ ! -L "$f" ] && status_logs+=("$f")
+  done
+  [ "${#status_logs[@]}" -gt 0 ] || return 0
+  awk "$FM_OUTAGE_SOURCES_AWK" "${status_logs[@]}" 2>/dev/null | LC_ALL=C sort
+}
+
+# Evaluate the summary alarm (see "Summary alarm" above). Posts at most one
+# notification and never fails its caller. A second mate home never posts.
+fm_outage_alarm_evaluate() {  # <home> <state-dir>
+  local home=$1 state=$2 alarm sources level posted=clear at=0 line field interval now summary title
+  fm_root_is_secondmate_home "$home" && return 0
+  alarm="$state/.model-outage-alarm"
+  sources=$(fm_outage_open_sources "$state")
+  level=clear
+  [ -z "$sources" ] || level=open
+  if [ -f "$alarm" ] && [ ! -L "$alarm" ] && IFS= read -r line < "$alarm" 2>/dev/null; then
+    for field in $line; do
+      case "$field" in
+        level=open|level=clear) posted=${field#level=} ;;
+        at=*) at=${field#at=} ;;
+      esac
+    done
+  fi
+  case "$at" in ''|*[!0-9]*) at=0 ;; esac
+  [ "$level" != "$posted" ] || return 0
   interval=${FM_OUTAGE_ALARM_INTERVAL_SECS:-$FM_OUTAGE_ALARM_INTERVAL_SECS_DEFAULT}
   case "$interval" in ''|*[!0-9]*) interval=$FM_OUTAGE_ALARM_INTERVAL_SECS_DEFAULT ;; esac
   now=$(date +%s)
-  last=$(cat "$ledger" 2>/dev/null || true)
-  case "$last" in ''|*[!0-9]*) last=0 ;; esac
-  if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$interval" ]; then
-    return 0
+  [ "$at" -eq 0 ] || [ $((now - at)) -ge "$interval" ] || return 0
+  printf 'v1 level=%s at=%s\n' "$level" "$now" > "$alarm.tmp.$$" 2>/dev/null \
+    && mv -f "$alarm.tmp.$$" "$alarm" 2>/dev/null
+  rm -f "$alarm.tmp.$$" 2>/dev/null || true
+  if [ "$level" = open ]; then
+    summary="Model API errors stopped: $(printf '%s\n' "$sources" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }'). Supervision retries on its own; nothing is lost."
+    title=$FM_OUTAGE_OUTAGE_TITLE
+  else
+    summary="Every model outage has cleared and supervision has resumed."
+    title=$FM_OUTAGE_RECOVERY_TITLE
   fi
-  printf '%s\n' "$now" > "$ledger" 2>/dev/null || true
-  if [ -n "$episode" ]; then
-    { : > "$(fm_outage_alerted_path "$state" "$episode")"; } 2>/dev/null || true
-  fi
-  wedge_alarm_notify "$summary" "$(fm_outage_marker_path "$state")" "$FM_OUTAGE_OUTAGE_TITLE" || true
+  wedge_alarm_notify "$summary" "$alarm" "$title" || true
   return 0
-}
-
-# Recovery alert for <episode>, posted only when that episode's outage alert
-# was posted. The rate-limit ledger stays untouched.
-fm_outage_alarm_recovered() {  # <state-dir> <summary> <episode>
-  local state=$1 summary=$2 marker
-  marker=$(fm_outage_alerted_path "$state" "${3:-}")
-  [ -n "${3:-}" ] && [ -f "$marker" ] || return 0
-  rm -f "$marker" 2>/dev/null || true
-  wedge_alarm_notify "$summary" "$(fm_outage_marker_path "$state")" "$FM_OUTAGE_RECOVERY_TITLE" || true
-  return 0
-}
-
-# Route one outage event: a second mate home appends <parent-line> to its
-# parent channel, and the main home raises the alert with <summary>.
-# <kind> is outage or recovered; <episode> pairs a recovery alert with its
-# outage alert (fm_outage_alarm).
-fm_outage_notify() {  # <home> <state-dir> <outage|recovered> <summary> <parent-line> [<episode>]
-  local home=$1 state=$2 kind=$3 summary=$4 parent_line=$5 episode=${6:-} parent
-  if fm_root_is_secondmate_home "$home"; then
-    parent=$(fm_outage_parent_status "$home") || return 0
-    printf '%s\n' "$parent_line" >> "$parent" 2>/dev/null || true
-    return 0
-  fi
-  case "$kind" in
-    recovered) fm_outage_alarm_recovered "$state" "$summary" "$episode" ;;
-    *) fm_outage_alarm "$state" "$summary" "$episode" ;;
-  esac
 }
 
 # A primary StopFailure: record it, then report it. A second mate home appends
-# its parent blocker once per episode; the main home tries its rate-limited
-# alert on every failure until the episode's alert has posted. Prints the
-# failure count.
+# its parent blocker once per episode; the main home evaluates its alarm.
+# Prints the failure count.
 fm_outage_primary_failed() {  # <home> <state-dir> <error-class>
-  local home=$1 state=$2 class=$3 count label owed=1
+  local home=$1 state=$2 class=$3 count
   count=$(fm_outage_record "$state" "$class")
-  label=$(fm_outage_home_label "$home")
   if fm_root_is_secondmate_home "$home"; then
-    [ "$count" = 1 ] || owed=0
+    [ "$count" != 1 ] || fm_outage_parent_append "$home" \
+      "blocked [key=model-outage]: $(fm_outage_home_label "$home") stopped on a model API error ($class); it retries on its own and reports recovery here"
   else
-    [ ! -f "$(fm_outage_alerted_path "$state" primary)" ] || owed=0
-  fi
-  if [ "$owed" = 1 ]; then
-    fm_outage_notify "$home" "$state" outage \
-      "$label stopped on a model API error ($class). Supervision is paused and retries on its own; nothing is lost." \
-      "blocked [key=model-outage]: $label stopped on a model API error ($class); it retries on its own and reports recovery here" \
-      primary
+    fm_outage_alarm_evaluate "$home" "$state"
   fi
   printf '%s' "$count"
 }
 
 # A primary Stop after an outage: the model answers again. Clears the record,
-# fresh or finished, and raises the recovery alert or parent resolution.
-# Returns 1 when no outage was recorded.
+# fresh or finished, then appends the parent resolution (second mate home) or
+# evaluates the alarm (main home). Returns 1 when no outage was recorded.
 fm_outage_recover() {  # <home> <state-dir>
-  local home=$1 state=$2 class since now dur label
+  local home=$1 state=$2 class since now dur
   fm_outage_recorded "$state" || return 1
   class=$(fm_outage_field "$state" error 2>/dev/null || printf 'unknown')
   since=$(fm_outage_field "$state" since 2>/dev/null || true)
@@ -280,20 +303,36 @@ fm_outage_recover() {  # <home> <state-dir>
   case "$since" in ''|*[!0-9]*) since=$now ;; esac
   dur=$(( (now - since) / 60 ))
   rm -f "$(fm_outage_marker_path "$state")" 2>/dev/null || true
-  label=$(fm_outage_home_label "$home")
-  fm_outage_notify "$home" "$state" recovered \
-    "$label answers again after ${dur} min of model errors ($class). Supervision resumed." \
-    "resolved [key=model-outage]: $label answers again after ${dur} min of model errors ($class); supervision resumed" \
-    primary
+  if fm_root_is_secondmate_home "$home"; then
+    fm_outage_parent_append "$home" \
+      "resolved [key=model-outage]: $(fm_outage_home_label "$home") answers again after ${dur} min of model errors ($class); supervision resumed"
+  else
+    fm_outage_alarm_evaluate "$home" "$state"
+  fi
   return 0
 }
 
-# Watcher hook: inspect the last line of each changed status file and raise or
-# forward model-error and model-outage events. Never fails its caller.
+# Watcher hook over the changed status files. A second mate home forwards each
+# worker's model-error blocker and resolution to its parent as
+# model-outage-<task>; the main home evaluates its alarm when a changed file
+# ends on an outage line. Never fails its caller.
 fm_outage_signal_scan() {  # <home> <state-dir> <file>...
-  local home=$1 state=$2 f task last note secondmate=0 label
+  local home=$1 state=$2 f task last note label evaluate=0
   shift 2
-  fm_root_is_secondmate_home "$home" && secondmate=1
+  if ! fm_root_is_secondmate_home "$home"; then
+    for f in "$@"; do
+      case "$f" in *.status) ;; *) continue ;; esac
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      case "$(grep -v '^[[:space:]]*$' "$f" 2>/dev/null | tail -1)" in
+        'blocked [key=model-error]:'*|'resolved [key=model-error]:'*|'blocked [key=model-outage'*|'resolved [key=model-outage'*)
+          evaluate=1
+          break
+          ;;
+      esac
+    done
+    [ "$evaluate" = 0 ] || fm_outage_alarm_evaluate "$home" "$state"
+    return 0
+  fi
   label=$(fm_outage_home_label "$home")
   for f in "$@"; do
     case "$f" in *.status) ;; *) continue ;; esac
@@ -304,57 +343,12 @@ fm_outage_signal_scan() {  # <home> <state-dir> <file>...
     note=${note#"${note%%[![:space:]]*}"}
     case "$last" in
       'blocked [key=model-error]:'*)
-        if [ "$secondmate" = 1 ]; then
-          fm_outage_notify "$home" "$state" outage "" \
-            "blocked [key=model-outage-$task]: worker $task in $label: $note"
-        else
-          fm_outage_notify "$home" "$state" outage "worker $task: $note" ""
-        fi
+        fm_outage_parent_append "$home" "blocked [key=model-outage-$task]: worker $task in $label: $note"
         ;;
       'resolved [key=model-error]:'*)
-        [ "$secondmate" = 1 ] || continue
-        fm_outage_notify "$home" "$state" recovered "" \
-          "resolved [key=model-outage-$task]: worker $task in $label: $note"
-        ;;
-      'blocked [key=model-outage-'*)
-        [ "$secondmate" = 0 ] || continue
-        fm_outage_notify "$home" "$state" outage "$note" ""
+        fm_outage_parent_append "$home" "resolved [key=model-outage-$task]: worker $task in $label: $note"
         ;;
     esac
-  done
-  [ "$secondmate" = 1 ] || fm_outage_child_alerts "$state"
-  return 0
-}
-
-# Main home only: reconcile each child second mate's own outage episode
-# ("status-<task>") with its model-outage decision on <task>.status. An open
-# decision whose alert has not posted retries the rate-limited alert, and a
-# closed decision whose alert posted raises the paired recovery alert.
-fm_outage_child_alerts() {  # <state-dir>
-  local state=$1 f task last note open
-  grep -l '^[^ ]* \[key=model-outage\]:' "$state"/*.status 2>/dev/null | while IFS= read -r f; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    task=$(basename "$f" .status)
-    last=$(grep '^[^ ]* \[key=model-outage\]:' "$f" 2>/dev/null | tail -1)
-    note=${last#*:}
-    note=${note#"${note%%[![:space:]]*}"}
-    open=0
-    case "$last" in
-      'blocked [key=model-outage]:'*)
-        open=1
-        # shellcheck source=bin/fm-classify-lib.sh
-        if declare -F status_decision_open >/dev/null \
-           || . "$FM_OUTAGE_LIB_DIR/fm-classify-lib.sh" 2>/dev/null; then
-          status_decision_open "$f" model-outage || open=0
-        fi
-        ;;
-    esac
-    if [ "$open" = 1 ]; then
-      [ -f "$(fm_outage_alerted_path "$state" "status-$task")" ] \
-        || fm_outage_alarm "$state" "$note" "status-$task"
-    else
-      fm_outage_alarm_recovered "$state" "$note" "status-$task"
-    fi
   done
   return 0
 }

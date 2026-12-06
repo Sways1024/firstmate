@@ -645,47 +645,47 @@ test_active_in_marked_secondmate_home() {
   pass "auto-arm: active in a marked secondmate home"
 }
 
-# Post this home's outage alert for its own episode through the outage
-# library, as the StopFailure hook does on an episode's first failure.
-post_primary_outage_alert() {  # <home>
+# Post this home's model-outage summary alarm for its open outage record
+# through the outage library, as the StopFailure hook does on a failure.
+post_outage_alarm() {  # <home>
   FM_WEDGE_ALARM_LOG=/dev/null FM_OUTAGE_ALARM_INTERVAL_SECS=0 bash -c '
     . "$1/bin/fm-outage-lib.sh"
-    fm_outage_alarm "$1/state" "outage" primary
+    fm_outage_alarm_evaluate "$1" "$1/state"
   ' _ "$1"
 }
 
 # A completed Stop after StopFailure turns (bin/fm-claude-stop-failure.sh) proves
-# the model answers again: the outage record clears and recovery is reported in
-# every mode, including an idle home and away mode, before those gates exit.
-# A recovery alert is owed only when the episode's outage alert was posted.
+# the model answers again: the outage record clears and the summary alarm posts
+# its recovery in every mode, including an idle home and away mode, before those
+# gates exit. The recovery posts only when the alarm had posted the outage.
 test_stop_after_model_outage_reports_recovery() {
   local dir parent sm log out status
   log="$TMP_ROOT/outage-recovery.log"
   : > "$log"
   dir=$(make_primary_dir "$TMP_ROOT/outage-recovery")
   printf 'v1 error=rate_limit since=%s last=%s count=3\n' "$(($(date +%s) - 600))" "$(date +%s)" > "$dir/state/.model-outage"
-  post_primary_outage_alert "$dir"
-  out=$(FM_WEDGE_ALARM_LOG="$log" run_autoarm "$dir" 2>/dev/null); status=$?
+  post_outage_alarm "$dir"
+  out=$(FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" 2>/dev/null); status=$?
   expect_code 0 "$status" "an idle home's recovery Stop must not rewake: $out"
   [ ! -e "$dir/state/.model-outage" ] || fail "a completed Stop must clear the outage record"
-  grep -q $'^osascript\tfirstmate answers again after 10 min of model errors (rate_limit). Supervision resumed.\tfirstmate: model answering again$' "$log" \
+  grep -q $'^osascript\tEvery model outage has cleared and supervision has resumed\\.\tfirstmate: model answering again$' "$log" \
     || fail "the recovery alert is missing or wrong: $(cat "$log")"
 
   : > "$log"
-  printf 'v1 error=overloaded since=1 last=1 count=1\n' > "$dir/state/.model-outage"
-  post_primary_outage_alert "$dir"
+  printf 'v1 error=overloaded since=%s last=%s count=1\n' "$(date +%s)" "$(date +%s)" > "$dir/state/.model-outage"
+  post_outage_alarm "$dir"
   : > "$dir/state/.afk"
-  FM_WEDGE_ALARM_LOG="$log" run_autoarm "$dir" >/dev/null 2>&1
+  FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" >/dev/null 2>&1
   [ ! -e "$dir/state/.model-outage" ] || fail "recovery must be reported in away mode too"
   [ "$(wc -l < "$log")" -eq 1 ] || fail "away-mode recovery must alert once: $(cat "$log")"
   rm -f "$dir/state/.afk"
 
-  # An episode whose outage alert the rate limit suppressed owes no recovery.
+  # An outage the alarm never posted has no recovery to post.
   : > "$log"
   printf 'v1 error=overloaded since=%s last=%s count=1\n' "$(date +%s)" "$(date +%s)" > "$dir/state/.model-outage"
-  FM_WEDGE_ALARM_LOG="$log" run_autoarm "$dir" >/dev/null 2>&1
-  [ ! -e "$dir/state/.model-outage" ] || fail "a Stop must clear an outage record whose alert was suppressed"
-  [ ! -s "$log" ] || fail "an episode with no posted outage alert must not post a recovery alert: $(cat "$log")"
+  FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" >/dev/null 2>&1
+  [ ! -e "$dir/state/.model-outage" ] || fail "a Stop must clear an outage record the alarm never posted"
+  [ ! -s "$log" ] || fail "an outage the alarm never posted must not post a recovery alert: $(cat "$log")"
 
   : > "$log"
   parent="$TMP_ROOT/outage-parent"
@@ -699,7 +699,7 @@ test_stop_after_model_outage_reports_recovery() {
     || fail "a second mate must resolve its parent blocker on recovery: $(cat "$parent/state/sm-autoarm-1.status" 2>/dev/null)"
   [ ! -s "$log" ] || fail "a second mate must not alert locally on recovery: $(cat "$log")"
 
-  out=$(FM_WEDGE_ALARM_LOG="$log" run_autoarm "$dir" 2>/dev/null)
+  out=$(FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" 2>/dev/null)
   [ ! -s "$log" ] || fail "a Stop with no recorded outage must not report recovery"
   pass "auto-arm: a Stop after a model outage clears it and reports recovery in every mode"
 }
