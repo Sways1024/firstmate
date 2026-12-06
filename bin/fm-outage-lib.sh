@@ -29,10 +29,11 @@
 # behind, and its recovery alert fires only by consuming that marker, so a
 # flapping model cannot post an unbounded stream of alert pairs. Episodes:
 # "primary" for this home's own Claude session, "status-<task>" for a child
-# second mate's own outage reported on <task>.status. The primary episode's
-# alert stays owed until it posts: every failure of the episode retries it
-# while its marker is absent, so a first attempt the ledger suppressed still
-# alerts once the window allows.
+# second mate's own outage reported on <task>.status. An episode's alert stays
+# owed until it posts: every failure of a primary episode, and every watcher
+# scan while a child's model-outage decision stays open, retries it while its
+# marker is absent, so a first attempt the ledger suppressed still alerts once
+# the window allows.
 #
 # Worker status lines: a Claude worker's StopFailure appends
 # "blocked [key=model-error]: ..." to its own status log, and its next turn
@@ -315,19 +316,45 @@ fm_outage_signal_scan() {  # <home> <state-dir> <file>...
         fm_outage_notify "$home" "$state" recovered "" \
           "resolved [key=model-outage-$task]: worker $task in $label: $note"
         ;;
-      'blocked [key=model-outage]:'*)
-        [ "$secondmate" = 0 ] || continue
-        fm_outage_notify "$home" "$state" outage "$note" "" "status-$task"
-        ;;
       'blocked [key=model-outage-'*)
         [ "$secondmate" = 0 ] || continue
         fm_outage_notify "$home" "$state" outage "$note" ""
         ;;
-      'resolved [key=model-outage]:'*)
-        [ "$secondmate" = 0 ] || continue
-        fm_outage_notify "$home" "$state" recovered "$note" "" "status-$task"
+    esac
+  done
+  [ "$secondmate" = 1 ] || fm_outage_child_alerts "$state"
+  return 0
+}
+
+# Main home only: reconcile each child second mate's own outage episode
+# ("status-<task>") with its model-outage decision on <task>.status. An open
+# decision whose alert has not posted retries the rate-limited alert, and a
+# closed decision whose alert posted raises the paired recovery alert.
+fm_outage_child_alerts() {  # <state-dir>
+  local state=$1 f task last note open
+  grep -l '^[^ ]* \[key=model-outage\]:' "$state"/*.status 2>/dev/null | while IFS= read -r f; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    task=$(basename "$f" .status)
+    last=$(grep '^[^ ]* \[key=model-outage\]:' "$f" 2>/dev/null | tail -1)
+    note=${last#*:}
+    note=${note#"${note%%[![:space:]]*}"}
+    open=0
+    case "$last" in
+      'blocked [key=model-outage]:'*)
+        open=1
+        # shellcheck source=bin/fm-classify-lib.sh
+        if declare -F status_decision_open >/dev/null \
+           || . "$FM_OUTAGE_LIB_DIR/fm-classify-lib.sh" 2>/dev/null; then
+          status_decision_open "$f" model-outage || open=0
+        fi
         ;;
     esac
+    if [ "$open" = 1 ]; then
+      [ -f "$(fm_outage_alerted_path "$state" "status-$task")" ] \
+        || fm_outage_alarm "$state" "$note" "status-$task"
+    else
+      fm_outage_alarm_recovered "$state" "$note" "status-$task"
+    fi
   done
   return 0
 }

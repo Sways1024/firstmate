@@ -96,6 +96,7 @@ The Stop-owned auto-arm never runs for such a turn, so one failed wake-handling 
   A second mate home never alerts locally, so a Linux host never tries to notify the captain's Mac.
   Its own outage appends `blocked [key=model-outage]` to the routed parent channel and its recovery appends the matching `resolved` line; a model error from one of its workers is forwarded as `blocked [key=model-outage-<task>]`.
   The parent's watcher wakes on those lines through the existing second mate status route and raises the alert there.
+  While a second mate's own outage decision stays open, every later watcher scan retries an alert the rate limit suppressed until it posts, and the matching `resolved` line raises the paired recovery alert.
 
 Only Claude primaries and Claude workers report model outages this way; the other harnesses expose no equivalent failed-turn event to Firstmate today.
 

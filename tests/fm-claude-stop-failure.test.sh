@@ -272,6 +272,12 @@ test_suppressed_primary_alert_stays_owed_until_it_posts() {
   sed -n 2p "$log" | grep -q $'^osascript\tfirstmate stopped on a model API error (rate_limit).*\tfirstmate: model outage$' \
     || fail "the owed alert must be the primary's outage alert: $(cat "$log")"
 
+  printf '%s\n' "$(( $(date +%s) - 1801 ))" > "$dir/state/.model-outage-alarm"
+  rc=0
+  out=$(run_hook "$dir" "$(payload rate_limit)") || rc=$?
+  expect_code 2 "$rc" "a failing probe after a posted alert must still probe: $out"
+  [ "$(wc -l < "$log")" -eq 2 ] || fail "a posted episode alert must not repeat in a later window: $(cat "$log")"
+
   FM_HOME="$dir" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_recover "$1" "$1/state"' _ "$dir" \
     || fail "recovery found no outage record"
   [ "$(wc -l < "$log")" -eq 3 ] || fail "recovery must post the notice paired with the owed alert: $(cat "$log")"
@@ -345,6 +351,14 @@ test_finished_record_starts_a_fresh_episode() {
   pass "a finished outage record reads as inactive, and the next failure starts a new episode"
 }
 
+# Run the watcher's outage scan in <home> over the given changed files.
+scan_home() {  # <home> <file>...
+  local home=$1
+  shift
+  FM_HOME="$home" bash -c '. "$1/bin/fm-outage-lib.sh"; h=$2; shift 2; fm_outage_signal_scan "$h" "$h/state" "$@"' \
+    _ "$ROOT" "$home" "$@"
+}
+
 # The watcher hands every changed status file to fm_outage_signal_scan.
 test_signal_scan_alerts_in_main_home_and_forwards_from_secondmate() {
   local main sm parent log
@@ -362,17 +376,37 @@ test_signal_scan_alerts_in_main_home_and_forwards_from_secondmate() {
     fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-x.status"
     printf "resolved [key=model-outage]: second mate sm-x answers again\n" >> "$2/state/sm-x.status"
     fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-x.status"
-    printf "blocked [key=model-outage]: second mate sm-y stopped on a model API error (rate_limit)\n" > "$2/state/sm-y.status"
-    fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-y.status"
-    printf "resolved [key=model-outage]: second mate sm-y answers again\n" >> "$2/state/sm-y.status"
-    fm_outage_signal_scan "$2" "$2/state" "$2/state/sm-y.status"
   ' _ "$ROOT" "$main"
   [ "$(wc -l < "$log")" -eq 3 ] || fail "the main home must alert once per posted outage and its recovery: $(cat "$log")"
   grep -q $'\tworker w1: model API error (rate_limit)' "$log" || fail "worker alert missing: $(cat "$log")"
   grep -q $'\tsecond mate sm-x stopped on a model API error' "$log" || fail "child second mate alert missing: $(cat "$log")"
   grep -q $'\tsecond mate sm-x answers again\tfirstmate: model answering again$' "$log" \
     || fail "a child second mate's recovery must follow its posted outage alert: $(cat "$log")"
-  grep -q 'sm-y' "$log" && fail "a rate-limited child outage must owe no recovery alert: $(cat "$log")"
+
+  # A child outage whose alert the rate limit suppressed stays owed: a later
+  # scan of any changed file posts it once the window allows, it never repeats,
+  # and the child's resolved line then posts the paired recovery.
+  : > "$log"
+  export FM_WEDGE_ALARM_LOG="$log"
+  printf 'blocked [key=model-outage]: second mate sm-y stopped on a model API error (rate_limit)\n' > "$main/state/sm-y.status"
+  printf '%s\n' "$(date +%s)" > "$main/state/.model-outage-alarm"
+  scan_home "$main" "$main/state/sm-y.status"
+  scan_home "$main" "$main/state/w2.status"
+  [ ! -s "$log" ] || fail "a child outage alert must respect the rate-limit window: $(cat "$log")"
+  printf '%s\n' "$(( $(date +%s) - 1801 ))" > "$main/state/.model-outage-alarm"
+  scan_home "$main" "$main/state/w2.status"
+  [ "$(wc -l < "$log")" -eq 1 ] || fail "a later scan after the window must post the owed child alert: $(cat "$log")"
+  grep -q $'\tsecond mate sm-y stopped on a model API error (rate_limit)\tfirstmate: model outage$' "$log" \
+    || fail "the owed alert must be the child's outage alert: $(cat "$log")"
+  printf '%s\n' "$(( $(date +%s) - 1801 ))" > "$main/state/.model-outage-alarm"
+  scan_home "$main" "$main/state/w2.status"
+  [ "$(wc -l < "$log")" -eq 1 ] || fail "a posted child alert must not repeat while its outage holds: $(cat "$log")"
+  printf 'resolved [key=model-outage]: second mate sm-y answers again\n' >> "$main/state/sm-y.status"
+  scan_home "$main" "$main/state/sm-y.status"
+  [ "$(wc -l < "$log")" -eq 2 ] || fail "the child's recovery must post the notice paired with its owed alert: $(cat "$log")"
+  sed -n 2p "$log" | grep -q $'\tsecond mate sm-y answers again\tfirstmate: model answering again$' \
+    || fail "the last alert must be the child's recovery notice: $(cat "$log")"
+  unset FM_WEDGE_ALARM_LOG
 
   parent="$TMP_ROOT/scan-parent"
   mkdir -p "$parent/state"
@@ -390,7 +424,7 @@ test_signal_scan_alerts_in_main_home_and_forwards_from_secondmate() {
     || fail "a second mate must forward its worker's model error to the parent: $(cat "$parent/state/sm-outage-1.status" 2>/dev/null)"
   grep -q '^resolved \[key=model-outage-w9\]: worker w9 in second mate sm-outage-1' "$parent/state/sm-outage-1.status" \
     || fail "a second mate must forward its worker's recovery to the parent"
-  pass "the watcher scan alerts in the main home and forwards worker model errors from a second mate"
+  pass "the watcher scan alerts in the main home, keeps a suppressed child second mate alert owed, and forwards worker model errors from a second mate"
 }
 
 test_linked_worktree_and_foreign_lock_stay_inert
