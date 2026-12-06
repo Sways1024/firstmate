@@ -121,7 +121,7 @@ mkdir -p "$STATE"
 # acknowledgement and its announced-via-status record through this owner.
 # shellcheck source=bin/fm-procevent-lib.sh
 . "$SCRIPT_DIR/fm-procevent-lib.sh"
-# Model-outage summary alarm and second mate parent reports (fm_outage_alarm_evaluate, fm_outage_signal_scan).
+# Model-outage summary alarm and second mate parent reports (fm_outage_check, fm_outage_signal_scan).
 # shellcheck source=bin/fm-outage-lib.sh
 . "$SCRIPT_DIR/fm-outage-lib.sh"
 
@@ -1183,8 +1183,9 @@ while :; do
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
   if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
-    # The model-outage summary alarm's scheduled evaluation (bin/fm-outage-lib.sh).
-    fm_outage_alarm_evaluate "$FM_HOME" "$STATE" || true
+    # The model-outage scheduled check: the summary alarm here, or a second
+    # mate's forwarded worker keys (bin/fm-outage-lib.sh).
+    fm_outage_check "$FM_HOME" "$STATE" || true
     rejected_checks=
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue

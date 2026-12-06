@@ -122,7 +122,7 @@ state/               volatile runtime signals; gitignored
   .watch-triage.log  watcher's ABSORBED-wake debug log only (size-capped); a delivered wake is never written here, so its absence from this log is not evidence the wake did not fire; never relied on, safe to delete
   .watch-cycle-exits.log  bounded arm-layer ledger of every observed watcher cycle, including each delivered wake's reason class and subject; bin/fm-watch-arm.sh owns it
   .watch-deliveries.log  bounded watcher record of every wake actually delivered to the supervisor, with its full reason text; these two logs, not the triage log, are the durable record of supervision wakes
-  .model-outage .model-outage-alarm .model-outage-probe.lock   Claude primary model-outage record, summary-alarm state, and recovery-probe lock (docs/watcher-continuity.md "Model outages"); never touch
+  .model-outage .model-outage-alarm .model-outage-forwarded .model-outage-probe.lock   Claude primary model-outage record, summary-alarm state, second mate forwarded-worker record, and recovery-probe lock (docs/watcher-continuity.md "Model outages"); never touch
   .last-watcher-beat watcher liveness beacon, touched every poll (including while absorbing benign wakes); guard scripts read it
   .subsuper-* .supervise-daemon.*   sub-supervisor internals; never touch
 .no-mistakes/        local validation state and evidence; gitignored

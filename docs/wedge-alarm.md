@@ -40,5 +40,5 @@ Suites that drive the model-outage alarm install their own recorder the same way
 Production leaves the seam unset and uses the configured real channels.
 
 `tests/fm-daemon.test.sh` covers directive parsing, rate limiting, timeout and process-group cleanup, argv-safe dispatch, channel fallback, and safe `command:` summary delivery.
-`tests/fm-claude-stop-failure.test.sh` covers the model-outage summary alarm's transitions, its minimum gap with a pending change, and second mate silence.
+`tests/fm-claude-stop-failure.test.sh` covers the model-outage summary alarm's transitions, its minimum gap with a pending change, its aged-out wording, and second mate silence.
 [`verification/supervision.md`](verification/supervision.md#wedge-alarm-channels) records the bounded manual macOS and Herdr channel proof.

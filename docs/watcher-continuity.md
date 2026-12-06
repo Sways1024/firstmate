@@ -94,9 +94,13 @@ The Stop-owned auto-arm never runs for such a turn, so one failed wake-handling 
   The alarm posts one notification when the first outage opens and one when the last one closes, with at least `FM_OUTAGE_ALARM_INTERVAL_SECS`, 30 minutes by default, between any two.
   It keeps only the last posted level and time in `state/.model-outage-alarm`, so a change during that gap posts at the first evaluation after it, and a change that flips back within the gap posts nothing.
   The watcher evaluates it on its `FM_CHECK_INTERVAL` check cadence, so a pending notification never waits for unrelated fleet activity; the `StopFailure` and `Stop` hooks and the watcher's scan of a changed outage line also evaluate it for promptness.
+  That scheduled evaluation runs only while a watcher runs, so in a home with no crew and no away mode, a clear that falls inside the minimum gap posts at the next evaluation after the gap, for example the first check of the next watcher.
+  When the level clears only because the primary record aged out, no recovery was confirmed, so the alarm posts "model outage status unknown" instead of "model answering again".
 - **Second mates.**
   A second mate home never alerts locally, so a Linux host never tries to notify the captain's Mac.
   Its own outage appends `blocked [key=model-outage]` to the routed parent channel and its recovery appends the matching `resolved` line; a model error from one of its workers is forwarded as `blocked [key=model-outage-<task>]`.
+  Forwarding follows the worker's last `model-error` line rather than its last line, and the second mate remembers each forwarded worker in `state/.model-outage-forwarded`.
+  The second mate's changed-file scan and its watcher's `FM_CHECK_INTERVAL` check both forward the matching `resolved` line once a remembered worker's log is gone or its last `model-error` line is no longer `blocked`, such as after a teardown, a later status line, or a `captain-held` close, so a forwarded source cannot pin the parent's alarm open.
   The parent's watcher wakes on those lines through the existing second mate status route, and the parent's summary alarm counts them as sources.
 
 Only Claude primaries and Claude workers report model outages this way; the other harnesses expose no equivalent failed-turn event to Firstmate today.
@@ -111,7 +115,7 @@ The same suite covers ordinary same-process session replacement for `/new`, `/re
 Two cases in it pin the no-write guarantee above, proving a linked task worktree and a plain non-home checkout each keep no state directory at all after the hook runs.
 `FM_CLAUDE_LIVE_E2E=1 tests/fm-claude-stop-autoarm-live-e2e.test.sh` starts with the reproduced stale-lock state, runs session start first, completes two tokenless cycles, and checks the competing-live-owner negative control.
 `tests/fm-turnend-guard.test.sh` covers the cooperative `--claude` guard, including monotonic failed-epoch progression, the integrated bounded fail-open, post-alarm continuation suppression, and positive recovery reset.
-`tests/fm-claude-stop-failure.test.sh` covers the model-outage hook's scope and identity gates, the outage record, the fresh episode after a finished record, the doubling single-flight probe, the idle-home case, the summary alarm's sources, transitions, and minimum gap, second mate parent reports, and the watcher's outage scan.
+`tests/fm-claude-stop-failure.test.sh` covers the model-outage hook's scope and identity gates, the outage record, the fresh episode after a finished record, the doubling single-flight probe, the idle-home case, the summary alarm's sources, transitions, minimum gap, and aged-out wording, second mate parent reports and their forwarded-worker closes, and the watcher's outage scan.
 The model-outage behavior of the other owners is covered in `tests/fm-claude-stop-autoarm.test.sh` (recovery), `tests/fm-daemon.test.sh` (the held buffer), `tests/fm-busy-adapter-wiring.test.sh` (the worker hook), `tests/fm-crew-state.test.sh` (the blocked worker state), and `tests/fm-watch-triage.test.sh` (the immediate wake and alert, and the summary alarm's scheduled evaluation on the check cadence).
 
 ## Active limits and verification

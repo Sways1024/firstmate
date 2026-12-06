@@ -317,6 +317,43 @@ test_summary_alarm_keeps_a_minimum_gap() {
   pass "the summary alarm keeps 30 minutes between posts, posts a pending change after the gap, and drops a flip back inside it"
 }
 
+# A primary record that ages out was never seen to recover, so a clear that
+# rests on it must not claim the model answers again; a record that had
+# already finished before the alarm opened does not count.
+test_summary_alarm_aged_out_record_posts_unknown_status() {
+  local home log old stale
+  home="$TMP_ROOT/aged-out"
+  mkdir -p "$home/state"
+  log="$TMP_ROOT/aged-out.log"
+  : > "$log"
+  export FM_WEDGE_ALARM_LOG="$log"
+  old=$(( $(date +%s) - 20000 ))
+  printf 'v1 error=rate_limit since=%s last=%s count=2\n' "$old" "$old" > "$home/state/.model-outage"
+  printf 'blocked [key=model-error]: model API error (rate_limit) ended the turn; steer\n' > "$home/state/w1.status"
+  evaluate_alarm "$home"
+  [ "$(alert_count "$log")" -eq 1 ] || fail "a worker outage must post the outage alert: $(cat "$log")"
+  grep -q 'firstmate (' "$log" && fail "a finished primary record must not count as an open source: $(cat "$log")"
+  printf 'resolved [key=model-error]: the model answered again\n' >> "$home/state/w1.status"
+  age_past_gap "$home"
+  evaluate_alarm "$home"
+  [ "$(alert_count "$log")" -eq 2 ] || fail "the worker's recovery must post: $(cat "$log")"
+  sed -n 2p "$log" | grep -q $'\tfirstmate: model answering again$' \
+    || fail "a record that finished before the outage opened must not make its clear unknown: $(cat "$log")"
+
+  age_past_gap "$home"
+  FM_HOME="$home" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_primary_failed "$2" "$2/state" overloaded >/dev/null' _ "$ROOT" "$home"
+  [ "$(alert_count "$log")" -eq 3 ] || fail "the primary's new outage must post: $(cat "$log")"
+  stale=$(( $(date +%s) - 7201 ))
+  printf 'v1 error=overloaded since=%s last=%s count=1\n' "$stale" "$stale" > "$home/state/.model-outage"
+  age_past_gap "$home"
+  evaluate_alarm "$home"
+  [ "$(alert_count "$log")" -eq 4 ] || fail "a clear after the primary record aged out must post once: $(cat "$log")"
+  [ "$(sed -n 4p "$log")" = $'osascript\tNo model recovery confirmed for 2 hours; check firstmate.\tfirstmate: model outage status unknown' ] \
+    || fail "an aged-out primary record must post the unknown-status notice, not a recovery: $(cat "$log")"
+  unset FM_WEDGE_ALARM_LOG
+  pass "a clear that rests on an aged-out primary record posts an unknown-status notice instead of a recovery"
+}
+
 # A record whose last failure is older than twice the probe cap outlived its
 # outage (the home moved off Claude, or its session died). The next failure is
 # a new episode: it alerts, reports to the parent, and probes at the base wait.
@@ -407,6 +444,61 @@ test_signal_scan_evaluates_in_main_home_and_forwards_from_secondmate() {
   pass "the watcher scan updates the summary alarm in the main home and forwards worker model errors from a second mate"
 }
 
+# Run the watcher's scheduled outage check in <home>.
+check_home() {  # <home>
+  FM_HOME="$1" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_check "$2" "$2/state"' _ "$ROOT" "$1"
+}
+
+# A second mate's forwarded worker source must close however the worker stops
+# being blocked, or it would pin the parent's summary alarm open for good.
+test_secondmate_closes_forwarded_worker_sources() {
+  local parent sm channel log w
+  parent="$TMP_ROOT/fwd-parent"
+  mkdir -p "$parent/state"
+  sm=$(make_secondmate_dir "$TMP_ROOT/fwd-sm" local "$parent")
+  channel="$parent/state/sm-outage-1.status"
+  log="$TMP_ROOT/fwd.log"
+  : > "$log"
+  export FM_WEDGE_ALARM_LOG="$log"
+  for w in w1 w2 w3; do
+    printf 'working: build\nblocked [key=model-error]: model API error (rate_limit) ended the turn; steer\n' > "$sm/state/$w.status"
+  done
+  scan_home "$sm" "$sm/state/w1.status" "$sm/state/w2.status" "$sm/state/w3.status"
+  scan_home "$sm" "$sm/state/w1.status"
+  check_home "$sm"
+  [ "$(grep -c '^blocked \[key=model-outage-w1\]:' "$channel")" -eq 1 ] \
+    || fail "a still-blocked worker must reach the parent exactly once: $(cat "$channel")"
+  [ "$(grep -c '^blocked \[key=model-outage-' "$channel")" -eq 3 ] || fail "every blocked worker must reach the parent: $(cat "$channel")"
+  [ ! -s "$log" ] || fail "a second mate home must not alert locally: $(cat "$log")"
+  evaluate_alarm "$parent"
+  [ "$(alert_count "$log")" -eq 1 ] || fail "the parent must count forwarded workers as open: $(cat "$log")"
+
+  rm -f "$sm/state/w1.status"
+  printf 'resolved [key=model-error]: the model answered again\nworking: continuing the build\n' >> "$sm/state/w2.status"
+  printf 'captain-held [key=model-error]: tracked by hold-1\n' >> "$sm/state/w3.status"
+  scan_home "$sm" "$sm/state/w2.status"
+  grep -qx 'resolved \[key=model-outage-w2\]: worker w2 in second mate sm-outage-1: the model answered again' "$channel" \
+    || fail "a resolved line followed by another status line must still close the parent key: $(cat "$channel")"
+  check_home "$sm"
+  grep -qx 'resolved \[key=model-outage-w1\]: worker w1 in second mate sm-outage-1: its status log is gone' "$channel" \
+    || fail "a worker torn down while blocked must close its parent key on the scheduled check: $(cat "$channel")"
+  grep -qx 'resolved \[key=model-outage-w3\]: worker w3 in second mate sm-outage-1: no longer blocked on a model error (captain-held)' "$channel" \
+    || fail "a captain-held close in the second mate must close its parent key: $(cat "$channel")"
+  check_home "$sm"
+  [ "$(grep -c '^resolved ' "$channel")" -eq 3 ] || fail "each closed worker must resolve its parent key once: $(cat "$channel")"
+  age_past_gap "$parent"
+  evaluate_alarm "$parent"
+  [ "$(alert_count "$log")" -eq 2 ] || fail "the parent alarm must clear once every forwarded worker closes: $(cat "$log")"
+  sed -n 2p "$log" | grep -q $'\tfirstmate: model answering again$' || fail "the parent's clear must be the recovery notice: $(cat "$log")"
+
+  printf 'blocked [key=model-error]: model API error (overloaded) ended the turn; steer\n' >> "$sm/state/w2.status"
+  scan_home "$sm" "$sm/state/w2.status"
+  [ "$(grep -c '^blocked \[key=model-outage-w2\]:' "$channel")" -eq 2 ] \
+    || fail "a worker that fails again must be forwarded again: $(cat "$channel")"
+  unset FM_WEDGE_ALARM_LOG
+  pass "a second mate closes a forwarded worker key after a teardown, a later status line, or a captain-held close"
+}
+
 test_linked_worktree_and_foreign_lock_stay_inert
 test_primary_failure_records_alerts_once_and_probes_with_backoff
 test_probe_is_single_flight_and_yields_to_recovery
@@ -414,7 +506,9 @@ test_idle_home_records_and_alerts_without_probing
 test_secondmate_reports_to_parent_instead_of_alerting
 test_summary_alarm_posts_once_per_transition_across_sources
 test_summary_alarm_keeps_a_minimum_gap
+test_summary_alarm_aged_out_record_posts_unknown_status
 test_finished_record_starts_a_fresh_episode
 test_signal_scan_evaluates_in_main_home_and_forwards_from_secondmate
+test_secondmate_closes_forwarded_worker_sources
 
 echo "all fm-claude-stop-failure tests passed"
