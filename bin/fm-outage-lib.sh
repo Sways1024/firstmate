@@ -29,7 +29,10 @@
 # behind, and its recovery alert fires only by consuming that marker, so a
 # flapping model cannot post an unbounded stream of alert pairs. Episodes:
 # "primary" for this home's own Claude session, "status-<task>" for a child
-# second mate's own outage reported on <task>.status.
+# second mate's own outage reported on <task>.status. The primary episode's
+# alert stays owed until it posts: every failure of the episode retries it
+# while its marker is absent, so a first attempt the ledger suppressed still
+# alerts once the window allows.
 #
 # Worker status lines: a Claude worker's StopFailure appends
 # "blocked [key=model-error]: ..." to its own status log, and its next turn
@@ -242,13 +245,20 @@ fm_outage_notify() {  # <home> <state-dir> <outage|recovered> <summary> <parent-
   esac
 }
 
-# A primary StopFailure: record it and raise the alert or parent report once
-# per episode (the alarm is rate-limited on top). Prints the failure count.
+# A primary StopFailure: record it, then report it. A second mate home appends
+# its parent blocker once per episode; the main home tries its rate-limited
+# alert on every failure until the episode's alert has posted. Prints the
+# failure count.
 fm_outage_primary_failed() {  # <home> <state-dir> <error-class>
-  local home=$1 state=$2 class=$3 count label
+  local home=$1 state=$2 class=$3 count label owed=1
   count=$(fm_outage_record "$state" "$class")
   label=$(fm_outage_home_label "$home")
-  if [ "$count" = 1 ]; then
+  if fm_root_is_secondmate_home "$home"; then
+    [ "$count" = 1 ] || owed=0
+  else
+    [ ! -f "$(fm_outage_alerted_path "$state" primary)" ] || owed=0
+  fi
+  if [ "$owed" = 1 ]; then
     fm_outage_notify "$home" "$state" outage \
       "$label stopped on a model API error ($class). Supervision is paused and retries on its own; nothing is lost." \
       "blocked [key=model-outage]: $label stopped on a model API error ($class); it retries on its own and reports recovery here" \

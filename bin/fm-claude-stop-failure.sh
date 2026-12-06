@@ -24,7 +24,8 @@
 #     new episode.
 #   - Alarm: the first failure of an episode raises the out-of-band alert (main
 #     home) or appends "blocked [key=model-outage]" to the parent channel (a
-#     second mate home); the main-home alarm is rate-limited on top.
+#     second mate home). The main-home alarm is rate-limited, and an alert the
+#     limit suppressed stays owed, so a later failure of the episode posts it.
 #   - Probe: while supervision is needed or away mode is on, one single-flight
 #     sleeper waits a bounded backoff that doubles with each failure of the
 #     episode (FM_OUTAGE_PROBE_BASE_SECS, default 300, up to

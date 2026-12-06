@@ -70,6 +70,7 @@ The Stop-owned auto-arm never runs for such a turn, so one failed wake-handling 
 - **Primary.**
   The tracked `.claude/settings.json` registers `bin/fm-claude-stop-failure.sh` as a `StopFailure` hook with `asyncRewake: true`, under the same primary scope, session-lock identity, and Grok marker guard as the Stop hooks.
   It records the error class in `state/.model-outage` and raises the outage alert on the first failure of an episode.
+  When the shared rate limit suppresses that alert, it stays owed, and each later failure of the episode, such as a failing recovery probe, tries again until one posts.
   While supervision is needed or away mode is on, one single-flight sleeper waits a backoff that doubles with each failure of the episode, from 5 minutes up to 1 hour by default, then exits 2 to wake the session for one recovery turn.
   `StopFailure` is fire-and-forget, so a still-failing model simply ends that turn with another `StopFailure`, which schedules the next, longer wait; a holding limit costs at most one request per wait.
   The recovery turn is told to drain the durable wake queue and review the whole fleet, because wakes that arrived during the outage were never handled.

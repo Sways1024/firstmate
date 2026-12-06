@@ -240,6 +240,47 @@ test_alarm_rate_limit_survives_recovery() {
   pass "outage alerts stay rate-limited across recoveries, and a recovery alert fires once, only for a posted outage alert"
 }
 
+# The incident ordering: a worker's model-error alert fills the rate-limit
+# window, then the primary's own turns fail. The primary's alert stays owed
+# while the window holds, a failing probe after the window posts it, and the
+# recovery notice then pairs with it.
+test_suppressed_primary_alert_stays_owed_until_it_posts() {
+  local dir log rc out
+  dir=$(make_primary_dir "$TMP_ROOT/owed")
+  with_work "$dir"
+  log="$TMP_ROOT/owed.log"
+  : > "$log"
+  export FM_WEDGE_ALARM_LOG="$log"
+  export FM_OUTAGE_PROBE_BASE_SECS=1 FM_OUTAGE_PROBE_MAX_SECS=60
+  printf 'blocked [key=model-error]: model API error (rate_limit) ended the turn; steer\n' > "$dir/state/w1.status"
+  FM_HOME="$dir" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_signal_scan "$1" "$1/state" "$1/state/w1.status"' _ "$dir"
+  [ "$(wc -l < "$log")" -eq 1 ] || fail "the worker's model error must alert first: $(cat "$log")"
+
+  rc=0
+  out=$(run_hook "$dir" "$(payload rate_limit)") || rc=$?
+  expect_code 2 "$rc" "the primary's first failure must still probe: $out"
+  rc=0
+  out=$(run_hook "$dir" "$(payload rate_limit)") || rc=$?
+  expect_code 2 "$rc" "a failing probe must schedule the next probe: $out"
+  [ "$(wc -l < "$log")" -eq 1 ] || fail "the primary's alert must respect the rate-limit window: $(cat "$log")"
+
+  printf '%s\n' "$(( $(date +%s) - 1801 ))" > "$dir/state/.model-outage-alarm"
+  rc=0
+  out=$(run_hook "$dir" "$(payload rate_limit)") || rc=$?
+  expect_code 2 "$rc" "a failing probe after the window must still probe: $out"
+  [ "$(wc -l < "$log")" -eq 2 ] || fail "a failing probe after the window must post the owed outage alert: $(cat "$log")"
+  sed -n 2p "$log" | grep -q $'^osascript\tfirstmate stopped on a model API error (rate_limit).*\tfirstmate: model outage$' \
+    || fail "the owed alert must be the primary's outage alert: $(cat "$log")"
+
+  FM_HOME="$dir" bash -c '. "$1/bin/fm-outage-lib.sh"; fm_outage_recover "$1" "$1/state"' _ "$dir" \
+    || fail "recovery found no outage record"
+  [ "$(wc -l < "$log")" -eq 3 ] || fail "recovery must post the notice paired with the owed alert: $(cat "$log")"
+  sed -n 3p "$log" | grep -q $'\tfirstmate: model answering again$' \
+    || fail "the last alert must be the recovery notice: $(cat "$log")"
+  unset FM_WEDGE_ALARM_LOG FM_OUTAGE_PROBE_BASE_SECS FM_OUTAGE_PROBE_MAX_SECS
+  pass "a primary outage alert the rate limit suppressed stays owed, posts on a later failure, and pairs with recovery"
+}
+
 # A model that fails, answers, and fails again must not post an alert pair per
 # cycle: the 30-minute limit covers the whole flapping run.
 test_flapping_model_posts_one_alert_pair() {
@@ -358,6 +399,7 @@ test_probe_is_single_flight_and_yields_to_recovery
 test_idle_home_records_and_alerts_without_probing
 test_secondmate_reports_to_parent_instead_of_alerting
 test_alarm_rate_limit_survives_recovery
+test_suppressed_primary_alert_stays_owed_until_it_posts
 test_flapping_model_posts_one_alert_pair
 test_finished_record_starts_a_fresh_episode
 test_signal_scan_alerts_in_main_home_and_forwards_from_secondmate
