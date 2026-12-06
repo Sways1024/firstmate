@@ -11,8 +11,10 @@
 #   - adapter: busy + text left -> queued; idle + text left -> pending;
 #     busy + composer cleared -> empty; idle + cleared -> empty; unknown busy
 #     state + text left -> pending; blocked (a dialog) + text left -> pending.
-#   - Pi: a working Pi steer -> queued; an idle Pi steer is unchanged; `/quit`
-#     -> empty only when the agent left a resting shell.
+#   - Pi: a working Pi steer -> queued, but not when Pi was blocked before the
+#     Enter or the Enter key send failed; an idle Pi steer is unchanged; `/quit`
+#     -> empty only when the agent left a resting shell, never queued, and no
+#     further Enter once the agent has left the pane.
 #   - fm-send: a queued send exits 0, prints a `queued:` line, and closes a
 #     --resolve-key decision; the task's semantic busy source also proves a
 #     queue when native state reads idle, but never when it reads blocked; an
@@ -41,8 +43,10 @@ EMPTY_ROW='  ╭─────────────────────�
 # make_fake_herdr <dir>: a stateful `herdr` stub. The composer lives in
 # $FM_FAKE_COMPOSER and is what `pane read` returns. `pane send-keys <p> enter`
 # clears it unless $FM_FAKE_KEEP_TEXT=1 (the busy agent keeps queued text
-# visible). `agent get` reports $FM_FAKE_AGENT_BEFORE until the first Enter and
-# $FM_FAKE_AGENT_AFTER after it; the value `fail` makes the read exit 1.
+# visible), and fails without effect when $FM_FAKE_ENTER_FAIL=1. `agent get`
+# reports $FM_FAKE_AGENT_BEFORE until the first Enter and $FM_FAKE_AGENT_AFTER
+# for the first read after it, then $FM_FAKE_AGENT_LATER (default: the after
+# value); the value `fail` makes the read exit 1.
 make_fake_herdr() {  # <dir> -> echoes fakebin dir
   local fb="$1/fakebin"
   mkdir -p "$fb"
@@ -56,6 +60,7 @@ case "${1:-} ${2:-}" in
   "pane get") printf '{"result":{"pane":{"pane_id":"%s"}}}\n' "${3:-}" ;;
   "pane send-text") : ;;
   "pane send-keys")
+    [ "${FM_FAKE_ENTER_FAIL:-0}" = 1 ] && exit 1
     if [ "${4:-}" = enter ]; then
       touch "$entered"
       [ "${FM_FAKE_KEEP_TEXT:-0}" = 1 ] || printf '%b' "$FM_FAKE_EMPTY_ROW" > "$FM_FAKE_COMPOSER"
@@ -63,7 +68,13 @@ case "${1:-} ${2:-}" in
     ;;
   "pane read") cat "$FM_FAKE_COMPOSER" ;;
   "agent get")
-    if [ -e "$entered" ]; then s=${FM_FAKE_AGENT_AFTER:-idle}; else s=${FM_FAKE_AGENT_BEFORE:-idle}; fi
+    if [ -e "$entered" ]; then
+      printf '.' >> "$entered"
+      s=${FM_FAKE_AGENT_AFTER:-idle}
+      [ "$(wc -c < "$entered")" -le 1 ] || s=${FM_FAKE_AGENT_LATER:-$s}
+    else
+      s=${FM_FAKE_AGENT_BEFORE:-idle}
+    fi
     [ "$s" = fail ] && exit 1
     if [ "$s" = gone ]; then
       printf '{"error":{"code":"agent_not_found","message":"no agent"}}\n'
@@ -83,13 +94,14 @@ SH
 exit 0
 SH
   chmod +x "$fb/sleep"
-  # The shell's operating-system state for the agent-exit proof: S (at rest)
-  # unless $FM_FAKE_SHELL_STAT says otherwise.
-  cat > "$fb/ps" <<'SH'
+  # The shell's operating-system state for the agent-exit proof, handed to the
+  # adapter through FM_HERDR_PS_BIN: S (at rest) unless $FM_FAKE_SHELL_STAT
+  # says otherwise.
+  cat > "$fb/ps-stat" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "${FM_FAKE_SHELL_STAT:-Ss}"
 SH
-  chmod +x "$fb/ps"
+  chmod +x "$fb/ps-stat"
   cat > "$fb/fake-ssh" <<'SH'
 #!/usr/bin/env bash
 cat > /dev/null
@@ -186,7 +198,7 @@ PI_EMPTY_ROW='  ─────────────────────�
 # submit against a Pi-shaped pane, echo its verdict.
 pi_submit() {
   printf '%b' "$PI_PENDING_ROW" > "$DIR/composer"
-  PATH="$FB:$PATH" FM_HERDR_LOG="$DIR/herdr.log" FM_FAKE_COMPOSER="$DIR/composer" \
+  PATH="$FB:$PATH" FM_HERDR_PS_BIN="$FB/ps-stat" FM_HERDR_LOG="$DIR/herdr.log" FM_FAKE_COMPOSER="$DIR/composer" \
     FM_FAKE_EMPTY_ROW="$PI_EMPTY_ROW" FM_FAKE_AGENT_NAME="$1" FM_FAKE_AGENT_BEFORE="$2" \
     FM_FAKE_AGENT_AFTER="$3" FM_FAKE_KEEP_TEXT="$4" \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_send_text_submit default:w1:p2 "$1" 3 0.01 0' "$ROOT" "$5"
@@ -202,6 +214,17 @@ test_pi_working_steer_is_queued() {
   out=$(pi_submit "" working working 1 "hello captain")
   [ "$out" = unknown ] || fail "a working pane whose identity is not Pi must stay unknown, got '$out'"
   pass "herdr submit: a working Pi steer reports queued, an unidentified working pane stays unknown"
+}
+
+test_pi_working_steer_needs_working_baseline_and_enter() {
+  local out
+  case_env pi-blocked-baseline
+  out=$(pi_submit pi blocked working 0 "hello captain")
+  [ "$out" = unknown ] || fail "a Pi blocked by a dialog before the Enter must not be queued, got '$out'"
+  case_env pi-enter-failed
+  out=$(FM_FAKE_ENTER_FAIL=1 pi_submit pi working working 1 "hello captain")
+  [ "$out" = unknown ] || fail "a working Pi whose Enter key send failed must not be queued, got '$out'"
+  pass "herdr submit: a Pi steer is queued only from a working baseline with a delivered Enter"
 }
 
 test_pi_idle_steer_unchanged() {
@@ -234,6 +257,23 @@ test_pi_quit_with_agent_gone_is_empty() {
   pass "herdr submit: Pi /quit is confirmed by the agent leaving a resting shell, and only then"
 }
 
+test_pi_quit_is_never_queued() {
+  local out
+  case_env pi-quit-busy
+  out=$(pi_submit pi working working 1 /quit)
+  [ "$out" = unknown ] || fail "a /quit a working Pi has not acted on must not be queued, got '$out'"
+  pass "herdr submit: Pi /quit without a proven exit is never reported as queued"
+}
+
+test_pi_quit_no_enter_after_agent_left() {
+  local out
+  case_env pi-quit-left-late
+  out=$(FM_FAKE_SHELL_STAT=R FM_FAKE_AGENT_LATER=gone pi_submit pi idle idle 1 /quit)
+  [ "$out" = unknown ] || fail "a /quit whose agent left without a resting shell should be unknown, got '$out'"
+  [ "$(enter_count)" -eq 1 ] || fail "no further Enter may reach a pane whose agent has left, sent $(enter_count)"
+  pass "herdr submit: Pi /quit sends no further Enter once the agent has left the pane"
+}
+
 # --- fm-send end to end -------------------------------------------------------
 
 setup_home() {  # <name> <harness> -> echoes a home with a recorded Herdr task t1
@@ -248,7 +288,7 @@ setup_home() {  # <name> <harness> -> echoes a home with a recorded Herdr task t
 run_send() {  # <home> <before> <after> <keep-text> <args...>; stderr -> $DIR/err
   local home=$1 before=$2 after=$3 keep=$4
   shift 4
-  env PATH="$FB:$PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$home" FM_SEND_SETTLE=0 \
+  env PATH="$FB:$PATH" FM_HERDR_PS_BIN="$FB/ps-stat" FM_HOME="$home" FM_ROOT_OVERRIDE="$home" FM_SEND_SETTLE=0 \
     FM_HERDR_LOG="$DIR/herdr.log" FM_FAKE_COMPOSER="$DIR/composer" FM_FAKE_EMPTY_ROW="${SEND_EMPTY_ROW:-$EMPTY_ROW}" \
     FM_FAKE_AGENT_NAME="${SEND_AGENT_NAME:-}" FM_FAKE_AGENT_BEFORE="$before" FM_FAKE_AGENT_AFTER="$after" FM_FAKE_KEEP_TEXT="$keep" \
     "$SEND" "$@" </dev/null >/dev/null 2>"$DIR/err"
@@ -345,10 +385,17 @@ test_fm_send_pi_busy_and_quit() {
   printf '%b' "$PI_PENDING_ROW" > "$DIR/composer"
   home=$(setup_home send-pi-quit pi)
   run_send "$home" idle gone 0 t1 /quit; rc=$?
-  SEND_AGENT_NAME="" SEND_EMPTY_ROW=""
   expect_code 0 "$rc" "a /quit that Pi obeyed must exit 0"$'\n'"$(cat "$DIR/err")"
   assert_no_grep 'not submitted' "$DIR/err" "a completed Pi /quit must not report a failure"
-  pass "fm-send: a busy Pi steer is a queued delivery and a completed Pi /quit succeeds"
+  case_env send-pi-quit-busy
+  printf '%b' "$PI_PENDING_ROW" > "$DIR/composer"
+  home=$(setup_home send-pi-quit-busy pi)
+  run_send "$home" working working 1 t1 /quit; rc=$?
+  SEND_AGENT_NAME="" SEND_EMPTY_ROW=""
+  [ "$rc" -ne 0 ] || fail "a /quit a busy Pi never acted on must fail"$'\n'"$(cat "$DIR/err")"
+  assert_no_grep 'queued:' "$DIR/err" "a /quit without a proven exit must not be reported as queued"
+  assert_grep 'not submitted' "$DIR/err" "a /quit without a proven exit should be reported as not submitted"
+  pass "fm-send: a busy Pi steer is a queued delivery, a completed Pi /quit succeeds, an unproven one fails"
 }
 
 test_fm_send_remote_queued_crosses_transport() {
@@ -380,8 +427,11 @@ test_busy_cleared_is_empty
 test_idle_cleared_is_empty
 test_unknown_text_left_is_pending
 test_pi_working_steer_is_queued
+test_pi_working_steer_needs_working_baseline_and_enter
 test_pi_idle_steer_unchanged
 test_pi_quit_with_agent_gone_is_empty
+test_pi_quit_is_never_queued
+test_pi_quit_no_enter_after_agent_left
 test_fm_send_queued_closes_resolve_key
 test_fm_send_submitted_does_not_say_queued
 test_fm_send_semantic_busy_proves_queue

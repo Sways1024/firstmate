@@ -220,8 +220,10 @@ An agent that is mid-turn, such as Claude Code or OpenCode, accepts Enter as a m
 So when that fallback still reads pending after every Enter retry and native state reads `working` at that moment, the adapter reports `queued` instead of `pending`.
 `fm-send` treats `queued` as a confirmed delivery, says so in a `queued:` line, and for a recorded task also accepts the task's semantic busy state as that proof unless native state reads `blocked`.
 A blocked target, or an idle or unreadable one with no semantic busy proof, still fails when text is left in the composer.
-A working Pi takes typed text plus Enter as a queued steering message, but its composer is never classified while it works, so the conservative fallback reads unknown there; a native identity of exactly Pi `working` read at that moment reports `queued` instead.
+A working Pi takes typed text plus Enter as a queued steering message, but its composer is never classified while it works, so the conservative fallback reads unknown there.
+The adapter reports `queued` instead only when the native identity read exactly Pi `working` both before the Enter and at that moment, and that Enter key send succeeded; a Pi blocked by a dialog before the Enter, or an Enter that never reached the pane, stays unknown.
 Pi's `/quit` succeeds by removing the agent from the pane, so when the pane held Pi before the send, the agent-exit proof below (no registered agent and the pane's shell at rest) confirms it as submitted.
+An exit command is never reported `queued`: without that proof it keeps the failure verdicts, and once the pane no longer holds a registered agent it stops sending Enter, so a shell left behind never receives one.
 These Pi behaviors were reported on Pi 1.8.0 and are covered by stub tests in `tests/fm-herdr-submit-busy.test.sh`, not re-verified against a live Pi; other harnesses' exit commands keep the generic verdicts until observed.
 A fully unreadable target stops retrying and reports unknown.
 The poll density bounds the residual possibility of an extremely fast complete turn; a missed transition can cause only a redundant Enter on an empty composer, never duplicate message text.
