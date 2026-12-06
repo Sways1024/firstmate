@@ -380,6 +380,31 @@ test_active_run_is_authoritative() {
   pass "active run-step is authoritative"
 }
 
+# A worker whose last turn Claude ended on an API error is stopped, not working:
+# an active run and an older working/paused status line must not hide it.
+test_model_error_stop_outranks_run_and_stale_log() {
+  reset_fakes
+  local d gen out
+  d=$(new_case model-error)
+  make_repo_on_branch "$d/wt" fm/feat-me
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/feat-me.meta" "window=fm:fm-feat-me" "worktree=$d/wt" "kind=ship" "harness=claude"
+  printf 'paused: waiting for a validation slot\n' > "$d/state/feat-me.status"
+  FM_FAKE_AXI_STATUS="$(run_running fm/feat-me)"
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$d/state" feat-me)
+  "$ROOT/bin/fm-busy-event.sh" apply "$d/state" feat-me idle --gen "$gen" \
+    --source claude-hook --event stop-failure.rate_limit >/dev/null
+  out=$(run_crew_state "$d" feat-me)
+  assert_contains "$out" "state: blocked" "model-error stop -> blocked"
+  assert_contains "$out" "stopped on a model error (rate_limit" "model-error stop names the error class"
+
+  "$ROOT/bin/fm-busy-event.sh" apply "$d/state" feat-me busy --gen "$gen" \
+    --source claude-hook --event user-prompt-submit >/dev/null
+  out=$(run_crew_state "$d" feat-me)
+  assert_contains "$out" "state: working" "a new turn after the model error reads normally"
+  pass "a model-error stop reports blocked with its class ahead of a run and a stale log"
+}
+
 # (b) needs-decision log + a resumed (running/fixing) run = SUPERSEDED
 test_stale_needs_decision_superseded() {
   reset_fakes
@@ -1727,6 +1752,7 @@ test_missing_run_head_falls_back_to_current_state() {
 }
 
 test_active_run_is_authoritative
+test_model_error_stop_outranks_run_and_stale_log
 test_stale_needs_decision_superseded
 test_stale_blocked_superseded
 test_genuine_parked_not_superseded

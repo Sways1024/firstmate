@@ -341,6 +341,74 @@ tests/fm-claude-stop-autoarm.test.sh
 tests/fm-turnend-guard.test.sh
 ```
 
+## Model outages
+
+The `StopFailure` contract behind [`../watcher-continuity.md`](../watcher-continuity.md#model-outages) was verified on 2026-12-05 against Claude Code 2.1.337 on macOS, in a scratch directory with its own `--settings` file and a dedicated tmux socket.
+
+The installed binary's hook metadata describes the event as:
+
+```text
+StopFailure:{summary:"When the turn ends due to an API error",description:"Fires instead of Stop when an API error (rate limit, auth failure, etc.) ended the turn. Fire-and-forget \u2014 hook output and exit codes are ignored.",matcherMetadata:{values:["rate_limit","overloaded","authentication_failed","oauth_org_not_allowed",...xRo()?["account_on_hold"]:[],"verification_required","billing_error","invalid_request","model_not_found","server_error","max_output_tokens","cloud_credential_error","unknown"]}}
+```
+
+`$SCRATCH` below stands for that scratch directory.
+A probe hook counted its firings, kept each payload, and exited 2 after a short sleep for its first two firings:
+
+```sh
+#!/bin/bash
+D=$SCRATCH
+n=$(( $(cat $D/count 2>/dev/null || echo 0) + 1 )); echo $n > $D/count
+cat > $D/payload.$n
+echo "$(date +%s) firing=$n" >> $D/log
+[ "$n" -ge 3 ] && exit 0
+sleep 4
+echo "outage probe $n: reply with the single word PONG" >&2
+exit 2
+```
+
+It was registered with `"StopFailure":[{"hooks":[{"type":"command","command":"$SCRATCH/hook.sh","asyncRewake":true,"timeout":120}]}]`, next to a `Stop` hook that only logged, and a failing turn was forced with an unknown model:
+
+```sh
+tmux -L fmsftest new-session -d -s t -c "$SCRATCH" \
+  "claude --model claude-nonexistent-model-xyz --settings $SCRATCH/settings.json"
+```
+
+After one prompt, the log showed three firings five seconds apart, so each exit 2 woke the idle session for another turn, and each of those turns failed with another `StopFailure`:
+
+```text
+1796486185 firing=1
+1796486190 firing=2
+1796486195 firing=3
+```
+
+Each payload carried `"hook_event_name":"StopFailure","error":"model_not_found"` and `last_assistant_message` with the error text Claude showed.
+The pane rendered each rewake as `Stop hook feedback` between the failed turns.
+After the session switched to a working model, the next probe rewake ran a successful turn, and that turn ended with the ordinary `Stop` hook (`1796486239 stop` in the log).
+
+Do not switch the lab session's model with `/model`: Claude Code saves that choice as the user's default for new sessions, so restore `~/.claude/settings.json` afterwards if it was used.
+
+The changed Notification Center script, which now takes its title as the second argument, was checked without posting a notification:
+
+```sh
+osacompile -o "$SCRATCH/t.scpt" -e 'on run argv' \
+  -e 'display notification (item 1 of argv) with title (item 2 of argv) sound name "Basso"' -e 'end run'
+osascript -e 'on run argv' -e 'return (item 1 of argv) & " | " & (item 2 of argv)' -e 'end run' \
+  'summary "quoted"; text' 'firstmate: model outage'
+```
+
+Observed output: the script compiled, and the second command printed `summary "quoted"; text | firstmate: model outage`.
+
+Deterministic entry points:
+
+```sh
+tests/fm-claude-stop-failure.test.sh
+tests/fm-claude-stop-autoarm.test.sh
+tests/fm-busy-adapter-wiring.test.sh
+tests/fm-crew-state.test.sh
+tests/fm-daemon.test.sh
+tests/fm-watch-triage.test.sh
+```
+
 ## Wedge-alarm channels
 
 The two real notification channels were bounded manually on 2026-07-10 on macOS 26.5.2 with Herdr 0.7.3.

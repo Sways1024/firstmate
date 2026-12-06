@@ -44,6 +44,8 @@
 #   pi-ext           Pi/pi-signed per-task extension (agent_start/agent_settled)
 #   opencode-plugin  OpenCode per-task plugin (session.status)
 #   claude-hook      Claude lifecycle hooks (UserPromptSubmit/Stop/StopFailure/SessionEnd)
+#                    A StopFailure close records idle with event
+#                    stop-failure.<error-class> (fm_busy_stop_failure below).
 #   codex-hook, codex-appserver  reserved: Codex, gated by
 #                    fm_busy_codex_semantic_source
 #   kimi-wire, kimi-hook  reserved: standalone Kimi, gated by fm_busy_kimi_verified
@@ -292,6 +294,31 @@ fm_busy_record_read() {  # <state-dir> <id>
     return 1
   fi
   printf '%s %s %s %s %s' "$r_state" "$r_source" "$r_event" "$r_seq" "$r_ts"
+}
+
+# fm_busy_stop_failure: when the task's current lifecycle record is a turn
+# Claude closed on an API error (StopFailure) rather than a completion, print
+# "<error-class> <ts>"; fail otherwise.
+# The verdict stays idle for every busy-state consumer, because the worker is
+# not running and can take a steer, but crew state and the watcher's wake need
+# to tell "stopped on a model error" apart from "finished its turn".
+# Records written before the error class was captured read "unknown".
+fm_busy_stop_failure() {  # <state-dir> <id>
+  local out r_state r_event r_ts class
+  out=$(fm_busy_record_read "$1" "$2") || return 1
+  # out is "<state> <source> <event> <seq> <ts>".
+  r_state=${out%% *}
+  r_ts=${out##* }
+  out=${out#* }
+  out=${out#* }
+  r_event=${out%% *}
+  [ "$r_state" = idle ] || return 1
+  case "$r_event" in
+    stop-failure) class=unknown ;;
+    stop-failure.?*) class=${r_event#stop-failure.} ;;
+    *) return 1 ;;
+  esac
+  printf '%s %s' "$class" "$r_ts"
 }
 
 # fm_busy_turn_started_at: print the epoch at which the task's CURRENT busy

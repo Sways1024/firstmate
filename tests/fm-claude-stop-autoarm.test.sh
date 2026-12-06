@@ -22,6 +22,18 @@ ln -s /bin/bash "$FAKEBIN/claude"
 FAKE_CLAUDE="$FAKEBIN/claude"
 export FAKE_CLAUDE
 
+# Every out-of-band alert (the model-outage recovery notice) goes to a recorder,
+# never a real notification. It logs "<channel>\t<summary>\t<title>".
+ALARM_REC="$TMP_ROOT/alarm-rec"
+cat > "$ALARM_REC" <<'REC'
+#!/usr/bin/env bash
+printf '%s\t%s\t%s\n' "${1:-}" "${2:-}" "${3:-}" >> "${FM_WEDGE_ALARM_LOG:-/dev/null}"
+exit 0
+REC
+chmod +x "$ALARM_REC"
+export FM_WEDGE_ALARM_EXEC="$ALARM_REC"
+export FM_WEDGE_ALARM_CHANNEL=osascript
+
 # Copy the hook and its sourced dependencies into a fixture checkout.
 install_autoarm_scripts() {
   local dir=$1
@@ -32,6 +44,9 @@ install_autoarm_scripts() {
   cp "$ROOT/bin/fm-wake-lib.sh" "$dir/bin/fm-wake-lib.sh"
   cp "$ROOT/bin/fm-session-lock-lib.sh" "$dir/bin/fm-session-lock-lib.sh"
   cp "$ROOT/bin/fm-lock.sh" "$dir/bin/fm-lock.sh"
+  cp "$ROOT/bin/fm-outage-lib.sh" "$dir/bin/fm-outage-lib.sh"
+  cp "$ROOT/bin/fm-alert-lib.sh" "$dir/bin/fm-alert-lib.sh"
+  cp "$ROOT/bin/fm-secondmate-parent-lib.sh" "$dir/bin/fm-secondmate-parent-lib.sh"
   chmod +x "$dir/bin/fm-claude-stop-autoarm.sh" "$dir/bin/fm-lock.sh"
 }
 
@@ -630,6 +645,65 @@ test_active_in_marked_secondmate_home() {
   pass "auto-arm: active in a marked secondmate home"
 }
 
+# Post this home's model-outage summary alarm for its open outage record
+# through the outage library, as the StopFailure hook does on a failure.
+post_outage_alarm() {  # <home>
+  FM_WEDGE_ALARM_LOG=/dev/null FM_OUTAGE_ALARM_INTERVAL_SECS=0 bash -c '
+    . "$1/bin/fm-outage-lib.sh"
+    fm_outage_alarm_evaluate "$1" "$1/state"
+  ' _ "$1"
+}
+
+# A completed Stop after StopFailure turns (bin/fm-claude-stop-failure.sh) proves
+# the model answers again: the outage record clears and the summary alarm posts
+# its recovery in every mode, including an idle home and away mode, before those
+# gates exit. The recovery posts only when the alarm had posted the outage.
+test_stop_after_model_outage_reports_recovery() {
+  local dir parent sm log out status
+  log="$TMP_ROOT/outage-recovery.log"
+  : > "$log"
+  dir=$(make_primary_dir "$TMP_ROOT/outage-recovery")
+  printf 'v1 error=rate_limit since=%s last=%s count=3\n' "$(($(date +%s) - 600))" "$(date +%s)" > "$dir/state/.model-outage"
+  post_outage_alarm "$dir"
+  out=$(FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" 2>/dev/null); status=$?
+  expect_code 0 "$status" "an idle home's recovery Stop must not rewake: $out"
+  [ ! -e "$dir/state/.model-outage" ] || fail "a completed Stop must clear the outage record"
+  grep -q $'^osascript\tEvery model outage has cleared and supervision has resumed\\.\tfirstmate: model answering again$' "$log" \
+    || fail "the recovery alert is missing or wrong: $(cat "$log")"
+
+  : > "$log"
+  printf 'v1 error=overloaded since=%s last=%s count=1\n' "$(date +%s)" "$(date +%s)" > "$dir/state/.model-outage"
+  post_outage_alarm "$dir"
+  : > "$dir/state/.afk"
+  FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" >/dev/null 2>&1
+  [ ! -e "$dir/state/.model-outage" ] || fail "recovery must be reported in away mode too"
+  [ "$(wc -l < "$log")" -eq 1 ] || fail "away-mode recovery must alert once: $(cat "$log")"
+  rm -f "$dir/state/.afk"
+
+  # An outage the alarm never posted has no recovery to post.
+  : > "$log"
+  printf 'v1 error=overloaded since=%s last=%s count=1\n' "$(date +%s)" "$(date +%s)" > "$dir/state/.model-outage"
+  FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" >/dev/null 2>&1
+  [ ! -e "$dir/state/.model-outage" ] || fail "a Stop must clear an outage record the alarm never posted"
+  [ ! -s "$log" ] || fail "an outage the alarm never posted must not post a recovery alert: $(cat "$log")"
+
+  : > "$log"
+  parent="$TMP_ROOT/outage-parent"
+  mkdir -p "$parent/state"
+  sm=$(make_secondmate_dir "$TMP_ROOT/outage-sm")
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$parent" > "$sm/.fm-secondmate-parent"
+  printf 'v1 error=rate_limit since=%s last=1 count=1\n' "$(date +%s)" > "$sm/state/.model-outage"
+  FM_WEDGE_ALARM_LOG="$log" run_autoarm "$sm" >/dev/null 2>&1
+  grep -q '^resolved \[key=model-outage\]: second mate sm-autoarm-1 answers again after 0 min of model errors (rate_limit); supervision resumed$' \
+    "$parent/state/sm-autoarm-1.status" \
+    || fail "a second mate must resolve its parent blocker on recovery: $(cat "$parent/state/sm-autoarm-1.status" 2>/dev/null)"
+  [ ! -s "$log" ] || fail "a second mate must not alert locally on recovery: $(cat "$log")"
+
+  out=$(FM_WEDGE_ALARM_LOG="$log" FM_OUTAGE_ALARM_INTERVAL_SECS=0 run_autoarm "$dir" 2>/dev/null)
+  [ ! -s "$log" ] || fail "a Stop with no recorded outage must not report recovery"
+  pass "auto-arm: a Stop after a model outage clears it and reports recovery in every mode"
+}
+
 test_fm_lock_status_still_works_with_shared_lib() {
   local out
   out=$(FM_HOME="$TMP_ROOT/lock-status-home" bash "$ROOT/bin/fm-lock.sh" status 2>&1)
@@ -660,4 +734,5 @@ test_single_flight_admits_exactly_one_owner
 test_need_vanished_mid_cycle_closes_quietly
 test_afk_mid_cycle_suppresses_rewake
 test_active_in_marked_secondmate_home
+test_stop_after_model_outage_reports_recovery
 test_fm_lock_status_still_works_with_shared_lib

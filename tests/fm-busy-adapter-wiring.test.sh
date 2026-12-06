@@ -249,11 +249,11 @@ test_opencode_plugin_semantic_lifecycle() {
   pass "opencode plugin classifies from session.status, scoped to the latched worker session"
 }
 
-run_claude_hook() {  # <settings.json> <hook-event>
+run_claude_hook() {  # <settings.json> <hook-event> [payload-json]
   local cmd
   cmd=$(jq -r ".hooks[\"$2\"][0].hooks[0].command" "$1")
   [ -n "$cmd" ] && [ "$cmd" != null ] || fail "no $2 hook command in $1"
-  sh -c "$cmd"
+  printf '%s\n' "${3:-{\"hook_event_name\":\"$2\"}}" | sh -c "$cmd"
 }
 
 test_claude_hooks_semantic_lifecycle() {
@@ -310,6 +310,70 @@ test_claude_hooks_stale_incarnation_harmless() {
   pass "claude hook events from a superseded incarnation are rejected without breaking the hook"
 }
 
+# A Claude worker whose turn ends on an API error (StopFailure: a usage or rate
+# limit, billing, overload, ...) is stopped, not finished: the hook must wake
+# the watcher, name the error class in the lifecycle record and a keyed
+# blocker, and let the next turn close that blocker as it starts, so a status
+# line the worker writes during that turn stays its last line.
+test_claude_stop_failure_names_the_model_error() {
+  local rec id=busy-cl-3 out state settings status
+  rec=$(make_spawn_case claude-stop-failure claude "$id")
+  read_case_record "$rec"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR")
+  expect_code 0 $? "claude spawn should succeed: $out"
+  state="$HOME_DIR/state"
+  status="$state/$id.status"
+  settings="$WT_DIR/.claude/settings.local.json"
+
+  run_claude_hook "$settings" UserPromptSubmit || fail "UserPromptSubmit hook command failed"
+  rm -f "$state/$id.turn-ended"
+  run_claude_hook "$settings" StopFailure \
+    '{"hook_event_name":"StopFailure","error":"rate_limit","error_details":null,"last_assistant_message":"limit reached"}' \
+    || fail "StopFailure hook command failed"
+  [ -f "$state/$id.turn-ended" ] || fail "StopFailure must touch the turn-ended notification so the watcher wakes"
+  out=$(classify claude "$id" "$state")
+  [ "$out" = "idle claude-hook" ] || fail "StopFailure must still classify idle for busy guards, got '$out'"
+  out=$(fm_busy_stop_failure "$state" "$id") || fail "a StopFailure close must read as a model-error stop"
+  [ "${out%% *}" = rate_limit ] || fail "the model-error stop must name the error class, got '$out'"
+  grep -qx 'blocked \[key=model-error\]: model API error (rate_limit) ended the turn; steer the worker to continue once the model answers again' "$status" \
+    || fail "StopFailure must append a keyed model-error blocker naming the class: $(cat "$status" 2>/dev/null)"
+
+  run_claude_hook "$settings" StopFailure '{"error":"bad value; rm -rf /"}' || fail "StopFailure with a hostile class failed"
+  out=$(fm_busy_stop_failure "$state" "$id") || fail "a hostile error value must still record a model-error stop"
+  [ "${out%% *}" = unknown ] || fail "an unsafe error value must read as unknown, got '$out'"
+
+  run_claude_hook "$settings" Stop || fail "Stop hook command failed"
+  grep -q '^resolved \[key=model-error\]' "$status" \
+    && fail "a Stop must not append a model-error resolution: $(cat "$status")"
+
+  out=$(run_claude_hook "$settings" UserPromptSubmit) || fail "UserPromptSubmit hook command failed"
+  [ -z "$out" ] || fail "UserPromptSubmit must print nothing, because Claude adds its stdout to the prompt: $out"
+  out=$(classify claude "$id" "$state")
+  [ "$out" = "busy claude-hook" ] || fail "UserPromptSubmit must still open the turn, got '$out'"
+  [ "$(grep -c '^resolved \[key=model-error\]' "$status")" -eq 1 ] \
+    || fail "the next turn must append exactly one model-error resolution: $(cat "$status")"
+  [ "$(tail -1 "$status")" = 'resolved [key=model-error]: the worker was steered into a new turn; a further model error reopens this blocker' ] \
+    || fail "the next turn must resolve the open model-error blocker as it starts: $(tail -1 "$status")"
+  printf 'done: PR #7 opened\n' >> "$status"
+  run_claude_hook "$settings" Stop || fail "second Stop hook command failed"
+  fm_busy_stop_failure "$state" "$id" >/dev/null && fail "a completed turn must clear the model-error stop"
+  [ "$(tail -1 "$status")" = 'done: PR #7 opened' ] \
+    || fail "the worker's own line from that turn must stay last: $(tail -1 "$status")"
+  run_claude_hook "$settings" UserPromptSubmit || fail "third UserPromptSubmit hook command failed"
+  [ "$(grep -c '^resolved \[key=model-error\]' "$status")" -eq 1 ] \
+    || fail "a closed model-error blocker must not be resolved twice"
+
+  "$ROOT/bin/fm-busy-event.sh" arm "$state" "$id" >/dev/null
+  : > "$status"
+  run_claude_hook "$settings" StopFailure '{"error":"overloaded"}' \
+    || fail "a stale-gen StopFailure hook must still exit 0"
+  [ ! -s "$status" ] || fail "a stale-gen StopFailure must not write a blocker: $(cat "$status")"
+  printf 'blocked [key=model-error]: model API error (overloaded) ended the turn; steer the worker to continue once the model answers again\n' > "$status"
+  run_claude_hook "$settings" UserPromptSubmit || fail "a stale-gen UserPromptSubmit hook must still exit 0"
+  [ "$(wc -l < "$status")" -eq 1 ] || fail "a stale-gen UserPromptSubmit must not resolve a blocker: $(cat "$status")"
+  pass "claude StopFailure names the model error, wakes the watcher with a keyed blocker, and the next turn resolves it as it starts"
+}
+
 test_codex_unverified_until_a_semantic_source_exists() {
   local rec id=busy-cx-1 out state
   rec=$(make_spawn_case codex-unverified codex "$id")
@@ -349,6 +413,7 @@ test_kimi_and_grok_install_no_unverified_wiring
 test_opencode_plugin_semantic_lifecycle
 test_claude_hooks_semantic_lifecycle
 test_claude_hooks_stale_incarnation_harmless
+test_claude_stop_failure_names_the_model_error
 test_codex_unverified_until_a_semantic_source_exists
 
 echo "all fm-busy-adapter-wiring tests passed"

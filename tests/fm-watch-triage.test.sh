@@ -404,6 +404,68 @@ test_turn_ended_not_working_surfaced() {
   pass "a bare turn-end whose crew is not provably working is surfaced (the swallowed-finish fix)"
 }
 
+# A Claude worker whose turn ended on an API error writes a keyed model-error
+# blocker (bin/fm-claude-turnend-event.sh). The watcher must surface it at once,
+# even while an older run reads as working, and raise the out-of-band alert in
+# the main home (bin/fm-outage-lib.sh) - once, however often it re-scans.
+test_worker_model_error_surfaces_and_alerts() {
+  local dir state fakebin out pid alerts status_file
+  dir=$(make_case worker-model-error); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; alerts="$dir/alerts.log"; : > "$alerts"
+  status_file="$state/task.status"
+  printf 'working: compiling\nblocked [key=model-error]: model API error (rate_limit) ended the turn; steer the worker to continue once the model answers again\n' > "$status_file"
+  : > "$state/task.turn-ended"
+  export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
+  export FM_WEDGE_ALARM_CHANNEL=osascript FM_WEDGE_ALARM_LOG="$alerts"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "watcher did not surface a worker's model-error blocker"
+  unset FM_WEDGE_ALARM_CHANNEL FM_WEDGE_ALARM_LOG
+  grep -F "signal:" "$out" | grep -F "$status_file" >/dev/null || fail "the surfaced wake does not name the status log: $(cat "$out")"
+  [ "$(wc -l < "$alerts")" -eq 1 ] || fail "the main home must alert once for a worker model error: $(cat "$alerts")"
+  grep -q $'^osascript\tModel API errors stopped: worker task (rate_limit)\\.' "$alerts" \
+    || fail "the alert must name the worker and the error class: $(cat "$alerts")"
+  pass "a worker's model-error blocker surfaces at once and raises one out-of-band alert"
+}
+
+# The model-outage summary alarm's guarantee is the watcher's check cadence: a
+# change the minimum gap held back posts once the gap ends, when nothing but
+# time has changed and no wake carries it (bin/fm-outage-lib.sh).
+test_outage_alarm_posts_on_the_check_cadence_after_the_gap() {
+  local dir state fakebin out drain_out alerts status_file pid i
+  dir=$(make_case outage-alarm-cadence); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; drain_out="$dir/drain.out"; alerts="$dir/alerts.log"; : > "$alerts"
+  status_file="$state/sm-c.status"
+  printf 'v1 level=clear at=%s\n' "$(date +%s)" > "$state/.model-outage-alarm"
+  printf 'blocked [key=model-outage]: second mate sm-c stopped on a model API error (overloaded); it retries on its own and reports recovery here\n' > "$status_file"
+  export FM_WEDGE_ALARM_CHANNEL=osascript FM_WEDGE_ALARM_LOG="$alerts"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "watcher did not surface the second mate's outage blocker"
+  grep -F "signal: $status_file" "$out" >/dev/null || fail "the surfaced wake does not name the child's status log: $(cat "$out")"
+  [ ! -s "$alerts" ] || fail "an outage inside the minimum gap must not post: $(cat "$alerts")"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the outage blocker failed"
+
+  printf 'v1 level=clear at=%s\n' "$(( $(date +%s) - 1796 ))" > "$state/.model-outage-alarm"
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=1 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_live "$pid" 15 || fail "the watcher exited with nothing new to surface: $(cat "$out")"
+  [ ! -s "$alerts" ] || fail "the pending outage alert posted before the gap ended: $(cat "$alerts")"
+  i=0
+  while [ ! -s "$alerts" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -0 "$pid" 2>/dev/null || fail "the watcher must post the pending alert without a wake: $(cat "$out")"
+  reap "$pid"
+  unset FM_WEDGE_ALARM_CHANNEL FM_WEDGE_ALARM_LOG
+  [ "$(wc -l < "$alerts")" -eq 1 ] || fail "the check cadence must post the pending outage alert once the gap ends: $(cat "$alerts")"
+  grep -q $'^osascript\tModel API errors stopped: second mate sm-c (overloaded)\\.' "$alerts" \
+    || fail "the scheduled alert must name the open child second mate: $(cat "$alerts")"
+  pass "the watcher's check cadence posts a pending outage alarm once the minimum gap ends, with no file change or wake"
+}
+
 test_working_note_not_working_surfaced() {
   local dir state fakebin out drain_out status_file pid
   dir=$(make_case working-note-stopped); state="$dir/state"; fakebin="$dir/fakebin"
@@ -2758,6 +2820,8 @@ test_signal_crew_provably_working_classifier
 test_provably_working_signal_absorbed
 test_turn_ended_provably_working_absorbed
 test_turn_ended_not_working_surfaced
+test_worker_model_error_surfaces_and_alerts
+test_outage_alarm_posts_on_the_check_cadence_after_the_gap
 test_working_note_not_working_surfaced
 test_actionable_signal_surfaced
 test_terminal_stale_surfaced

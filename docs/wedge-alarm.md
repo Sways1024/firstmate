@@ -5,6 +5,9 @@ When injection cannot confirm a submit past `FM_MAX_DEFER_SECS`, `inject_wedge_a
 The active alert is pane-independent because a tmux status-line flash has no cross-backend equivalent and cannot reach an unattended captain reliably.
 The durable marker and tmux flash remain as additional signals.
 
+The channel code lives in `bin/fm-alert-lib.sh` and has a second caller: the model-outage alarm owned by `bin/fm-outage-lib.sh`, described in [`watcher-continuity.md`](watcher-continuity.md#model-outages).
+Both alarms use the same channel choice below and differ only in their summary, title, and timing; the model-outage alarm's timing is owned there.
+
 ## Channels
 
 `config/wedge-alarm` is local and gitignored.
@@ -25,15 +28,17 @@ Each channel is best-effort.
 A missing binary or non-zero exit logs a warning and continues to the next channel without crashing the daemon loop.
 Every invocation is process-group bounded by `FM_WEDGE_ALARM_TIMEOUT_SECS`, which defaults to 10 seconds, including `command:`, `osascript`, `herdr`, and the test seam.
 On timeout or daemon shutdown, the notifier process group is terminated and the next configured channel may run.
-AppleScript receives the summary as an argv item rather than interpolated source, so summary text cannot alter the script.
+AppleScript receives the summary and title as argv items rather than interpolated source, so their text cannot alter the script.
 See [`examples/wedge-alarm`](examples/wedge-alarm) for a copyable config.
 
 ## Test safety
 
-Every notifier routes through `FM_WEDGE_ALARM_EXEC` in `wedge_alarm_emit`.
+Every notifier routes through the `FM_WEDGE_ALARM_EXEC` seam in `wedge_alarm_emit`, and a seam command receives the channel, summary, and title as arguments.
 When the daemon is sourced as a library, that seam defaults to `discard`, so a test cannot accidentally post a real notification.
 `tests/wake-helpers.sh` replaces it with a recorder when a suite needs to assert channel selection and summary propagation.
+Suites that drive the model-outage alarm install their own recorder the same way.
 Production leaves the seam unset and uses the configured real channels.
 
 `tests/fm-daemon.test.sh` covers directive parsing, rate limiting, timeout and process-group cleanup, argv-safe dispatch, channel fallback, and safe `command:` summary delivery.
+`tests/fm-claude-stop-failure.test.sh` covers the model-outage summary alarm's transitions, its minimum gap with a pending change, its aged-out wording, and second mate silence.
 [`verification/supervision.md`](verification/supervision.md#wedge-alarm-channels) records the bounded manual macOS and Herdr channel proof.

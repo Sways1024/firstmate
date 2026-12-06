@@ -121,6 +121,9 @@ mkdir -p "$STATE"
 # acknowledgement and its announced-via-status record through this owner.
 # shellcheck source=bin/fm-procevent-lib.sh
 . "$SCRIPT_DIR/fm-procevent-lib.sh"
+# Model-outage summary alarm and second mate parent reports (fm_outage_check, fm_outage_signal_scan).
+# shellcheck source=bin/fm-outage-lib.sh
+. "$SCRIPT_DIR/fm-outage-lib.sh"
 
 WATCH_LOCK="$STATE/.watch.lock"
 WATCH_PATH="$SCRIPT_DIR/fm-watch.sh"
@@ -1180,6 +1183,9 @@ while :; do
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
   if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
+    # The model-outage scheduled check: the summary alarm here, or a second
+    # mate's forwarded worker keys (bin/fm-outage-lib.sh).
+    fm_outage_check "$FM_HOME" "$STATE" || true
     rejected_checks=
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
@@ -1272,6 +1278,11 @@ $pending
 EOF
     reason="signal:$files"
     procevent_keep_carried_folds "$files"
+    # A worker's model-error blocker or a child second mate's model-outage line
+    # updates the outage alarm here (main home) or reaches the parent (second
+    # mate home), whatever triage decides below (bin/fm-outage-lib.sh).
+    # shellcheck disable=SC2086  # $files is a space-separated status-path list (ids carry no spaces)
+    fm_outage_signal_scan "$FM_HOME" "$STATE" $files || true
     # Triage: a signal is ACTIONABLE when any of these holds (cheapest first):
     #   - it carries a folded process-event result (see procevent_fold_status),
     #     which was always actionable on its own;

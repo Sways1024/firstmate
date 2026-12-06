@@ -75,7 +75,7 @@ config/startup-memory-budget     primary-authoritative per-home startup-memory b
 config/herdr-presentation-spaces  optional "off" opt-out from, or "on" opt-in to, Herdr's default-on disposable single-task visual projection, which is unconfigured-default-on only at or above a Herdr version floor; LOCAL, gitignored; inherited by secondmate homes; see docs/herdr-backend.md "Presentation spaces"
 config/trace-context  optional presence flag enabling default-off native W3C trace-context propagation to spawned agents; LOCAL, gitignored; inherited by secondmate homes; see docs/configuration.md "Trace context propagation" and docs/trace-context.md
 config/cmux-socket-password  optional cmux control-socket password; LOCAL, gitignored; read fresh on every cmux CLI call and passed through without ever overriding an operator's own ambient CMUX_SOCKET_PASSWORD when absent (docs/cmux-backend.md "Setup")
-config/wedge-alarm  optional away-mode wedge-alarm active-alert directives; LOCAL, gitignored; absent means auto (macOS Notification Center when available); see docs/wedge-alarm.md
+config/wedge-alarm  optional active-alert directives for the away-mode wedge alarm and the model-outage alarm; LOCAL, gitignored; absent means auto (macOS Notification Center when available); see docs/wedge-alarm.md
 config/x-mode.env    generated Relay watcher cadence; LOCAL, gitignored; source before arming watcher when present
 data/                personal fleet records; LOCAL, gitignored as a whole
   backlog.md         task queue, dependencies, history
@@ -122,6 +122,7 @@ state/               volatile runtime signals; gitignored
   .watch-triage.log  watcher's ABSORBED-wake debug log only (size-capped); a delivered wake is never written here, so its absence from this log is not evidence the wake did not fire; never relied on, safe to delete
   .watch-cycle-exits.log  bounded arm-layer ledger of every observed watcher cycle, including each delivered wake's reason class and subject; bin/fm-watch-arm.sh owns it
   .watch-deliveries.log  bounded watcher record of every wake actually delivered to the supervisor, with its full reason text; these two logs, not the triage log, are the durable record of supervision wakes
+  .model-outage .model-outage-alarm .model-outage-forwarded .model-outage-probe.lock   Claude primary model-outage record, summary-alarm state, second mate forwarded-worker record, and recovery-probe lock (docs/watcher-continuity.md "Model outages"); never touch
   .last-watcher-beat watcher liveness beacon, touched every poll (including while absorbing benign wakes); guard scripts read it
   .subsuper-* .supervise-daemon.*   sub-supervisor internals; never touch
 .no-mistakes/        local validation state and evidence; gitignored
